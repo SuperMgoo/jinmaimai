@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 
 fn default_cat_breed() -> String {
-    "black".to_string()
+    "jinmaimai".to_string()
 }
 
 fn default_mcp_enabled() -> bool {
@@ -212,10 +212,10 @@ fn normalize_loaded_settings(mut parsed: AppSettings) -> AppSettings {
     parsed.scale = parsed.scale.clamp(0.20, 1.50);
     parsed.tail_key_mode = normalize_tail_key_mode(&parsed.tail_key_mode);
     parsed.tail_key_ids = normalize_tail_key_ids(&parsed.tail_key_ids);
-    // 已下线的品种：金麦麦沿用旧 id dafeiyu，其余旧品种回落小黑猫。
+    // 内置小黑猫已下线：金麦麦沿用旧 id dafeiyu，旧品种与 black 一律迁移到金麦麦。
     parsed.cat_breed = match parsed.cat_breed.as_str() {
-        "dafeiyu" => "jinmaimai".to_string(),
-        "ragdoll" | "orange-tabby" | "calico" | "tuxedo" | "siamese" => "black".to_string(),
+        "dafeiyu" | "ragdoll" | "black" | "orange-tabby" | "calico" | "tuxedo"
+        | "siamese" => "jinmaimai".to_string(),
         other => other.to_string(),
     };
     parsed

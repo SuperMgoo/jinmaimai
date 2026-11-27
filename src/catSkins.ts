@@ -188,16 +188,6 @@ export function resolveCustomSkin(raw: CatSkinConfig): ResolvedSkin {
 
 export const DEFAULT_BUILTIN_CATS: CatSkinConfig[] = [
   {
-    id: 'black',
-    name: '小黑猫',
-    emoji: '🐈‍⬛',
-    builtin: true,
-    furColor: '#141314',
-    eyeColorTop: '#d4f044',
-    accentColor: '#d2f244',
-    accentSideColor: '#8cb014',
-  },
-  {
     id: 'jinmaimai',
     name: '金麦麦',
     emoji: '🌾',

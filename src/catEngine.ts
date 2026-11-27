@@ -195,7 +195,7 @@ export class JinMaiMaiEngine {
   public showKeyBubbles = true;
   public privacyMode = false;
   public onAfterRender: (() => void) | null = null;
-  public catBreed: CatBreed = 'black';
+  public catBreed: CatBreed = 'jinmaimai';
   public customSkin: ResolvedSkin | null = null;
   public keyboardLayout: KeyboardLayoutId = '65';
   public keyboardOrientation: KeyboardOrientation = 'cat';
@@ -530,21 +530,21 @@ export class JinMaiMaiEngine {
   }
 
   public setCatAppearance(breedId: string, skin?: CatSkinConfig | null): void {
-    // 旧版布偶猫等品种已下线，旧配置一律回落到小黑猫。
-    if (breedId === 'ragdoll') breedId = 'black';
-    if (breedId === 'jinmaimai') {
+    // 内置小黑猫已下线：black / 旧品种一律迁移到金麦麦，自定义猫继续走通用渲染器。
+    if (breedId === 'ragdoll' || breedId === 'black') {
+      breedId = 'jinmaimai';
+    }
+    if (breedId === 'jinmaimai' && (!skin || skin.builtin)) {
       this.catBreed = 'jinmaimai';
       this.customSkin = null;
       catAudio.setPurrIntensity(0);
-    } else if ((breedId === 'black' || breedId === 'ragdoll') && (!skin || skin.builtin)) {
-      this.catBreed = breedId;
-      this.customSkin = null;
-    } else if (skin) {
+    } else if (skin && !skin.builtin) {
       this.catBreed = 'black';
       this.customSkin = resolveCustomSkin(skin);
     } else {
-      this.catBreed = 'black';
+      this.catBreed = 'jinmaimai';
       this.customSkin = null;
+      catAudio.setPurrIntensity(0);
     }
     this.syncLayoutPositions();
     this.wakeRendering();

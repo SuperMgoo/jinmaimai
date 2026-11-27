@@ -294,7 +294,7 @@ fn update_settings(app: AppHandle, state: State<'_, AppState>, mut patch: AppSet
     patch.cat_breed = if cat_exists(&clean_breed) {
         clean_breed
     } else {
-        "black".to_string()
+        "jinmaimai".to_string()
     };
     if patch.mcp_port == 0 {
         patch.mcp_port = 27420;
@@ -380,7 +380,7 @@ fn update_settings(app: AppHandle, state: State<'_, AppState>, mut patch: AppSet
     patch
 }
 
-const SIDE_MENU_LOGICAL_W: f64 = 266.0;
+const SIDE_MENU_LOGICAL_W: f64 = 340.0;
 
 /// Computes a non-overlapping physical position `(mx, my)` for the floating menu popover
 /// beside the cat window: prefers LEFT (since the cat defaults to bottom-right), then RIGHT,
@@ -768,7 +768,7 @@ pub fn apply_breed_and_save(app: &AppHandle, breed: &str) {
     let normalized = if cat_exists(&clean) {
         clean
     } else {
-        "black".to_string()
+        "jinmaimai".to_string()
     };
     let state = app.state::<AppState>();
     let updated = {

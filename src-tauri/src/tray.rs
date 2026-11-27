@@ -131,13 +131,12 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
         &[&obs_toggle, &obs_hide_pet, &obs_open_browser],
     )?;
 
-    let breed_black = MenuItem::with_id(app, "breed_black", "经典小黑猫", true, None::<&str>)?;
     let breed_jinmaimai = MenuItem::with_id(app, "breed_jinmaimai", "🌾 金麦麦", true, None::<&str>)?;
     let breed_menu = Submenu::with_items(
         app,
         "角色外观",
         true,
-        &[&breed_black, &breed_jinmaimai],
+        &[&breed_jinmaimai],
     )?;
 
     let scale_25 = MenuItem::with_id(app, "scale_25", "25%（迷你）", true, None::<&str>)?;
@@ -542,7 +541,6 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
                     let _ = mcp_toggle.set_checked(enabled);
                     let _ = app.emit("kuro-settings", s.clone());
                 }
-                "breed_black" => apply_breed_and_save(app, "black"),
                 "breed_jinmaimai" => apply_breed_and_save(app, "jinmaimai"),
                 "scale_25" => apply_scale_and_save(app, 0.25),
                 "scale_50" => apply_scale_and_save(app, 0.5),

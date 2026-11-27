@@ -55,7 +55,7 @@ let catList: CatSkinConfig[] = [...DEFAULT_BUILTIN_CATS];
 let currentSettings: ObsAppSettings = {
   scale: 1,
   showKeyBubbles: true,
-  catBreed: 'black',
+  catBreed: 'jinmaimai',
   keyboardLayout: '65',
   keyboardOrientation: 'cat',
   tailKeyMode: 'smart',
@@ -63,7 +63,7 @@ let currentSettings: ObsAppSettings = {
 };
 
 function applyState(): void {
-  const breedId = overrideBreed || currentSettings.catBreed || 'black';
+  const breedId = overrideBreed || currentSettings.catBreed || 'jinmaimai';
   const activeCat = catList.find((c) => c.id === breedId) ?? catList[0];
   const layout: KeyboardLayoutId =
     overrideLayout || (currentSettings.keyboardLayout === '108' ? '108' : '65');
@@ -81,7 +81,7 @@ function applyState(): void {
 
   engine.showKeyBubbles =
     overrideBubbles !== null ? overrideBubbles : currentSettings.showKeyBubbles !== false;
-  engine.setCatAppearance(activeCat?.id || 'black', activeCat);
+  engine.setCatAppearance(activeCat?.id || 'jinmaimai', activeCat);
   engine.setKeyboardConfig(layout, orient);
   engine.setTailKeyConfig(tailMode, tailIds);
   engine.setRenderScale(overrideScale ?? 1.0);

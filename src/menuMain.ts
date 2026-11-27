@@ -1,7 +1,12 @@
 import './style.css';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { DEFAULT_TAIL_KEY_IDS, isJinMaiMaiBreed, type KeyboardOrientation, type TailKeyMode } from './catEngine';
+import {
+  DEFAULT_TAIL_KEY_IDS,
+  isJinMaiMaiBreed,
+  type KeyboardOrientation,
+  type TailKeyMode,
+} from './catEngine';
 import { DEFAULT_BUILTIN_CATS, type CatSkinConfig } from './catSkins';
 import type { KeyboardLayoutId } from './keyboardLayout';
 
@@ -47,6 +52,8 @@ const TAIL_MODE_LABELS: Record<TailKeyMode, string> = {
   off: '仅摆动',
 };
 
+const DEFAULT_UPDATE_HINT = '有新版本会在这里提示';
+
 let settings: AppSettings = {
   x: null,
   y: null,
@@ -56,7 +63,7 @@ let settings: AppSettings = {
   showKeyBubbles: true,
   soundEnabled: true,
   autostart: false,
-  catBreed: 'black',
+  catBreed: 'jinmaimai',
   mcpEnabled: true,
   mcpPort: 27420,
   keyboardLayout: '65',
@@ -71,26 +78,26 @@ let settings: AppSettings = {
 
 let catList: CatSkinConfig[] = [...DEFAULT_BUILTIN_CATS];
 let sliderDragging = false;
-let currentAppVersion = '4.9.1';
+let currentAppVersion = '1.0.1';
 
-type MenuTabId = 'appearance' | 'system';
+type MenuTabId = 'companion' | 'keyboard' | 'system';
 
-let activeTab: MenuTabId = 'appearance';
+let activeTab: MenuTabId = 'companion';
 
 const menuEl = document.getElementById('context-menu') as HTMLDivElement;
 const tabBodyEl = document.getElementById('menu-tab-body') as HTMLDivElement | null;
-const breedPillsEl = document.getElementById('breed-pills') as HTMLDivElement;
+const breedPillsEl = document.getElementById('breed-pills') as HTMLDivElement | null;
 const scaleSliderEl = document.getElementById('scale-slider') as HTMLInputElement;
 const scaleValueEl = document.getElementById('scale-value') as HTMLButtonElement;
 const tailModeBadgeEl = document.getElementById('tail-mode-badge') as HTMLSpanElement;
 const tailKeysCountEl = document.getElementById('tail-keys-count') as HTMLSpanElement;
-const btnObsHideEl = document.getElementById('btn-obs-hide') as HTMLButtonElement;
+const btnObsHideEl = document.getElementById('btn-obs-hide') as HTMLDivElement | null;
 
 function closeMenu(): void {
   void invoke('close_context_menu');
 }
 
-/** 双页签切换：外观与互动 / 键盘·OBS·系统，切页后回到顶部。 */
+/** 三页签切换：陪伴 / 键盘与直播 / 系统，切页后回到顶部。 */
 function switchTab(nextTab: MenuTabId): void {
   activeTab = nextTab;
   document.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
@@ -111,60 +118,109 @@ function updateScaleSliderVisual(scaleVal: number): void {
   if (scaleSliderEl) {
     scaleSliderEl.value = String(pctNum);
     const fillPct = ((pctNum - 20) / (150 - 20)) * 100;
-    scaleSliderEl.style.setProperty('--pct', `${fillPct.toFixed(1)}%`);
+    scaleSliderEl.style.setProperty('--p', `${fillPct.toFixed(1)}%`);
   }
   if (scaleValueEl) {
     scaleValueEl.textContent = `${pctNum}%`;
   }
 }
 
-function renderBreedPills(): void {
+/** 拨杆开关：`.sw.on` 即点亮。 */
+function setSwitch(id: string, on: boolean): void {
+  const el = document.getElementById(id);
+  if (el) el.classList.toggle('on', on);
+}
+
+function currentBadgeSrc(): string {
+  const avatar = document.querySelector<HTMLImageElement>('.idcard .avatar');
+  return avatar ? avatar.src : '';
+}
+
+/** 角色卡：内置金麦麦用头像，MCP 捏出来的自定义猫用 emoji 占位；末尾一张虚线卡指向 MCP。 */
+function renderRoles(): void {
   if (!breedPillsEl) return;
+  const badge = currentBadgeSrc();
   breedPillsEl.innerHTML = '';
   for (const cat of catList) {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'breed-pill';
+    btn.className = 'role';
+    if (cat.id === settings.catBreed) {
+      btn.classList.add('active');
+    }
     btn.dataset.breed = cat.id;
-    const emoji = cat.emoji ? `${cat.emoji} ` : '🐱 ';
-    btn.textContent = `${emoji}${cat.name}`;
-    const accent = cat.accentColor || (cat.id === 'ragdoll' ? '#7ac7ff' : '#c8f538');
-    btn.style.setProperty('--pill-accent', accent);
-    btn.classList.toggle('active', cat.id === settings.catBreed);
+
+    if (cat.id === 'jinmaimai' && badge) {
+      const img = document.createElement('img');
+      img.src = badge;
+      img.alt = '';
+      btn.appendChild(img);
+    } else {
+      const chip = document.createElement('span');
+      chip.className = 'role-emoji';
+      chip.textContent = cat.emoji || '🐾';
+      btn.appendChild(chip);
+    }
+
+    const name = document.createElement('b');
+    name.textContent = cat.name;
+    btn.appendChild(name);
+
+    const tag = document.createElement('span');
+    tag.textContent = cat.builtin ? '内置角色' : 'MCP 自定义';
+    btn.appendChild(tag);
+
     breedPillsEl.appendChild(btn);
   }
+
+  const addBtn = document.createElement('button');
+  addBtn.type = 'button';
+  addBtn.className = 'role add';
+  addBtn.dataset.action = 'copy-mcp';
+  const plus = document.createElement('span');
+  plus.className = 'plus';
+  plus.textContent = '＋';
+  const addLabel = document.createElement('span');
+  addLabel.textContent = '用 MCP 捏一只';
+  addBtn.appendChild(plus);
+  addBtn.appendChild(addLabel);
+  breedPillsEl.appendChild(addBtn);
 }
 
 /** 金麦麦没有拍键的尾巴：把它的设置项整组隐藏（其它品种照常显示）。 */
 function syncTailRowVisibility(): void {
   const hide = isJinMaiMaiBreed(settings.catBreed);
   document.querySelectorAll<HTMLElement>('[data-tail-row]').forEach((el) => {
-    el.classList.toggle('tail-row-hidden', hide);
+    el.classList.toggle('hidden', hide);
   });
 }
 
-function syncUI(): void {
-  const setCheck = (id: string, on: boolean) => {
-    const el = document.getElementById(id);
-    if (el) el.textContent = on ? '✓' : '';
-  };
+function obsCopyHintText(): string {
+  return settings.obsEnabled ? `:${settings.obsPort || 27421}` : '复制';
+}
 
-  setCheck('chk-privacy', settings.privacyPasswordGuard !== false);
-  setCheck('chk-bubbles', settings.showKeyBubbles);
-  setCheck('chk-lock', settings.clickThroughLocked);
-  setCheck('chk-sound', settings.soundEnabled);
-  setCheck('chk-top', settings.alwaysOnTop);
-  setCheck('chk-autostart', settings.autostart);
-  setCheck('chk-mcp', settings.mcpEnabled);
-  setCheck('chk-obs', Boolean(settings.obsEnabled));
-  setCheck('chk-obs-hide', Boolean(settings.obsEnabled && settings.obsHidePet));
+function syncUI(): void {
+  setSwitch('sw-privacy', settings.privacyPasswordGuard !== false);
+  setSwitch('sw-bubbles', settings.showKeyBubbles);
+  setSwitch('sw-lock', settings.clickThroughLocked);
+  setSwitch('sw-sound', settings.soundEnabled);
+  setSwitch('sw-top', settings.alwaysOnTop);
+  setSwitch('sw-autostart', settings.autostart);
+  setSwitch('sw-mcp', settings.mcpEnabled);
+  setSwitch('sw-obs', Boolean(settings.obsEnabled));
+  setSwitch('sw-obs-hide', Boolean(settings.obsEnabled && settings.obsHidePet));
 
   if (btnObsHideEl) {
     btnObsHideEl.classList.toggle('hidden', !settings.obsEnabled);
   }
+
   const obsHint = document.getElementById('obs-copy-hint');
   if (obsHint && !obsHint.classList.contains('copied')) {
-    obsHint.textContent = settings.obsEnabled ? `:${settings.obsPort || 27421}` : '免抠像';
+    obsHint.textContent = obsCopyHintText();
+  }
+  const obsUrlEl = document.getElementById('obs-url');
+  if (obsUrlEl) {
+    obsUrlEl.textContent = `http://127.0.0.1:${settings.obsPort || 27421}`;
   }
 
   if (!sliderDragging) {
@@ -197,15 +253,21 @@ function syncUI(): void {
     tailKeysCountEl.textContent = `${tailIds.length} 键`;
   }
   syncTailRowVisibility();
+  renderRoles();
 
-  const activeCat = catList.find((c) => c.id === settings.catBreed) ?? catList[0];
-  renderBreedPills();
+  const noteEl = document.getElementById('role-note');
+  if (noteEl) {
+    const activeCat = catList.find((c) => c.id === settings.catBreed);
+    noteEl.textContent = activeCat ? `${activeCat.name} 正在桌面上陪你。` : '';
+  }
 
-  const headerEl = document.getElementById('menu-header');
-  if (headerEl && activeCat) {
-    const emoji = activeCat.emoji || '🐱';
-    headerEl.textContent = `${emoji} ${activeCat.name}`;
-    headerEl.style.color = activeCat.accentColor || '#c8f538';
+  const footVer = document.getElementById('foot-ver');
+  if (footVer) footVer.textContent = `JinMaiMai v${currentAppVersion}`;
+  const aboutVer = document.getElementById('about-ver');
+  if (aboutVer) aboutVer.textContent = `v${currentAppVersion}`;
+  const updateHint = document.getElementById('update-hint');
+  if (updateHint && !updateHint.classList.contains('copied')) {
+    updateHint.textContent = DEFAULT_UPDATE_HINT;
   }
 }
 
@@ -237,10 +299,10 @@ async function copyMcpConfig(): Promise<void> {
     const jsonText = await invoke<string>('get_mcp_config');
     await copyText(jsonText);
     if (hint) {
-      hint.textContent = '✓ 已复制';
+      hint.textContent = '已复制';
       hint.classList.add('copied');
       setTimeout(() => {
-        hint.textContent = 'AI 捏猫';
+        hint.textContent = '复制';
         hint.classList.remove('copied');
       }, 1800);
     }
@@ -258,11 +320,11 @@ async function copyObsUrl(): Promise<void> {
     const url = await invoke<string>('get_obs_url');
     await copyText(url);
     if (hint) {
-      hint.textContent = '✓ 已复制';
+      hint.textContent = '已复制';
       hint.classList.add('copied');
       setTimeout(() => {
         hint.classList.remove('copied');
-        hint.textContent = settings.obsEnabled ? `:${settings.obsPort || 27421}` : '免抠像';
+        hint.textContent = obsCopyHintText();
       }, 2000);
     }
   } catch (err) {
@@ -275,10 +337,10 @@ async function createDesktopShortcut(): Promise<void> {
   try {
     await invoke<string>('create_desktop_shortcut');
     if (hint) {
-      hint.textContent = '✓ 已创建';
+      hint.textContent = '已创建';
       hint.classList.add('copied');
       setTimeout(() => {
-        hint.textContent = '金麦麦';
+        hint.textContent = '创建';
         hint.classList.remove('copied');
       }, 1800);
     }
@@ -287,7 +349,7 @@ async function createDesktopShortcut(): Promise<void> {
     if (hint) {
       hint.textContent = '失败';
       setTimeout(() => {
-        hint.textContent = '金麦麦';
+        hint.textContent = '创建';
       }, 1800);
     }
   }
@@ -307,16 +369,17 @@ async function triggerManualUpdateCheck(): Promise<void> {
         void invoke('open_release_page', { url: info.releaseUrl });
       }
     } else if (hint) {
-      hint.textContent = `最新 v${info.currentVersion}`;
+      hint.textContent = `已经是最新 v${info.currentVersion}`;
       setTimeout(() => {
-        hint.textContent = `v${currentAppVersion}`;
+        hint.textContent = DEFAULT_UPDATE_HINT;
+        hint.classList.remove('copied');
       }, 2200);
     }
   } catch {
     if (hint) {
-      hint.textContent = '检查失败';
+      hint.textContent = '检查失败，稍后再试';
       setTimeout(() => {
-        hint.textContent = `v${currentAppVersion}`;
+        hint.textContent = DEFAULT_UPDATE_HINT;
       }, 2200);
     }
   }
@@ -335,8 +398,6 @@ async function bootstrap(): Promise<void> {
     }
     if (ver) {
       currentAppVersion = ver;
-      const hint = document.getElementById('update-hint');
-      if (hint) hint.textContent = `v${ver}`;
     }
   } catch (err) {
     console.error('Failed to load menu state:', err);
@@ -350,11 +411,11 @@ async function bootstrap(): Promise<void> {
 
   document.getElementById('btn-close-menu')?.addEventListener('click', () => closeMenu());
 
-  document.querySelectorAll<HTMLButtonElement>('.menu-tab-btn').forEach((btn) => {
+  document.querySelectorAll<HTMLButtonElement>('.tab').forEach((btn) => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
       const tab = btn.dataset.tab;
-      if (tab === 'appearance' || tab === 'system') switchTab(tab);
+      if (tab === 'companion' || tab === 'keyboard' || tab === 'system') switchTab(tab);
     });
   });
   switchTab(activeTab);
