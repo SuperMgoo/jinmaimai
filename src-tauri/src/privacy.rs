@@ -75,12 +75,106 @@ mod win_impl {
         COINIT_MULTITHREADED,
     };
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, UIA_EditControlTypeId,
+        CUIAutomation, IUIAutomation, IUIAutomationFocusChangedEventHandler,
+        IUIAutomationFocusChangedEventHandler_Impl, UIA_EditControlTypeId,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongPtrW,
         GetWindowThreadProcessId, GUITHREADINFO, GWL_STYLE,
     };
+
+    use std::sync::{Mutex, OnceLock};
+    use windows::core::implement;
+    use windows::Win32::UI::Accessibility::IUIAutomationElement;
+
+    /// Latest element that received keyboard focus, as reported by UIA focus events.
+    /// Chromium-based apps (Edge/Chrome/VS Code) only build their accessibility tree once a
+    /// client listens for focus events, and only the event carries the real focused Edit control;
+    /// `IUIAutomation::GetFocusedElement` returns the root document there. Keeping the element
+    /// lets the watcher re-check `IsPassword`/`HasKeyboardFocus` every tick, which stays correct
+    /// while the user keeps typing in the same password box.
+    /// `IUIAutomationElement` wraps a non-Send COM pointer; UIA elements are usable from any
+    /// MTA thread, and this one is only ever touched by the watcher thread + UIA event thread.
+    struct SendElem(IUIAutomationElement);
+    unsafe impl Send for SendElem {}
+    unsafe impl Sync for SendElem {}
+
+    static FOCUS_ELEM: OnceLock<Mutex<Option<SendElem>>> = OnceLock::new();
+
+    fn focus_slot() -> &'static Mutex<Option<SendElem>> {
+        FOCUS_ELEM.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Keeps a UIA focus-event registration alive. Registering for focus events is also what
+    /// makes Chromium/Electron providers (Edge, Chrome, VS Code) build their accessibility tree,
+    /// so `IsPassword` becomes queryable at all; the handler receives the truly focused element.
+    #[implement(IUIAutomationFocusChangedEventHandler)]
+    struct FocusProbe;
+
+    impl IUIAutomationFocusChangedEventHandler_Impl for FocusProbe_Impl {
+        fn HandleFocusChangedEvent(
+            &self,
+            sender: Option<&IUIAutomationElement>,
+        ) -> windows::core::Result<()> {
+            unsafe {
+                match sender {
+                    Some(el) => {
+                        let pwd = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+                        let ctrl = el.CurrentControlType().map(|c| c.0).unwrap_or(-1);
+                        let rc = el.CurrentBoundingRectangle().ok();
+                        let plausible = pwd
+                            && ctrl == UIA_EditControlTypeId.0
+                            && rc.map(|r| is_plausible_password_rect(r.top, r.bottom)).unwrap_or(false);
+                        if debug_enabled() {
+                            debug_line(&format!(
+                                "focus-event pwd={} ctrl={} rect={:?} plausible={}",
+                                pwd,
+                                ctrl,
+                                rc.map(|r| (r.left, r.top, r.right, r.bottom)),
+                                plausible
+                            ));
+                        }
+                        if let Ok(mut slot) = focus_slot().lock() {
+                            *slot = Some(SendElem(el.clone()));
+                        }
+                    }
+                    None => {
+                        if let Ok(mut slot) = focus_slot().lock() {
+                            *slot = None;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn focused_element_says_password() -> bool {
+        let el = match focus_slot().lock() {
+            Ok(slot) => match slot.as_ref() {
+                Some(el) => el.0.clone(),
+                None => return false,
+            },
+            Err(_) => return false,
+        };
+        unsafe {
+            let pwd = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+            let ctrl = el.CurrentControlType().map(|c| c.0).unwrap_or(-1);
+            let focused = el.CurrentHasKeyboardFocus().map(|b| b.as_bool()).unwrap_or(false);
+            let rect_ok = el
+                .CurrentBoundingRectangle()
+                .ok()
+                .map(|r| is_plausible_password_rect(r.top, r.bottom))
+                .unwrap_or(false);
+            if debug_enabled() {
+                debug_line(&format!(
+                    "elem-state pwd={} focus={} ctrl={} rect_ok={}",
+                    pwd, focused, ctrl, rect_ok
+                ));
+            }
+            pwd && focused && ctrl == UIA_EditControlTypeId.0 && rect_ok
+        }
+    }
 
     const ES_MULTILINE: isize = 0x0004;
     const ES_PASSWORD: isize = 0x0020;
@@ -106,6 +200,7 @@ mod win_impl {
 
     pub struct UiaDetector {
         uia: IUIAutomation,
+        _focus: Option<IUIAutomationFocusChangedEventHandler>,
         com_inited: bool,
     }
 
@@ -116,15 +211,44 @@ mod win_impl {
                 let com_inited = hr.is_ok();
                 let uia: IUIAutomation =
                     CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-                Some(Self { uia, com_inited })
+                let probe: IUIAutomationFocusChangedEventHandler = FocusProbe.into();
+                let registered = uia.AddFocusChangedEventHandler(None, &probe).is_ok();
+                if debug_enabled() {
+                    debug_line(&format!("uia focus handler registered={}", registered));
+                }
+                Some(Self {
+                    uia,
+                    _focus: if registered { Some(probe) } else { None },
+                    com_inited,
+                })
             }
         }
 
         pub fn focused_is_password(&self) -> bool {
+            if focused_element_says_password() {
+                return true;
+            }
             unsafe {
-                let Ok(el) = self.uia.GetFocusedElement() else {
-                    return false;
+                let el = match self.uia.GetFocusedElement() {
+                    Ok(el) => el,
+                    Err(e) => {
+                        if debug_enabled() {
+                            debug_line(&format!("uia GetFocusedElement failed: {:?}", e));
+                        }
+                        return false;
+                    }
                 };
+                let raw_pwd = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+                let ctrl = el.CurrentControlType().map(|c| c.0).unwrap_or(-1);
+                let rect = el.CurrentBoundingRectangle().ok();
+                if debug_enabled() {
+                    debug_line(&format!(
+                        "uia raw_pwd={} ctrl={} rect={:?}",
+                        raw_pwd,
+                        ctrl,
+                        rect.map(|r| (r.left, r.top, r.right, r.bottom))
+                    ));
+                }
                 let is_pwd = match el.CurrentIsPassword() {
                     Ok(b) => b.as_bool(),
                     Err(_) => false,
@@ -197,13 +321,51 @@ mod win_impl {
     }
 
     pub fn is_focused_password_field(uia: Option<&UiaDetector>) -> bool {
-        if classic_win32_is_password() {
-            return true;
+        let classic = classic_win32_is_password();
+        let uia_res = if classic {
+            false
+        } else if let Some(det) = uia {
+            det.focused_is_password()
+        } else {
+            false
+        };
+        if debug_enabled() {
+            let fg = unsafe {
+                let h = GetForegroundWindow();
+                let mut buf = [0u16; 256];
+                let n = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32);
+                String::from_utf16_lossy(&buf[..n.max(0) as usize])
+            };
+            let info = format!(
+                "fg_class={} classic={} uia_present={} uia={} final={}",
+                fg,
+                classic,
+                uia.is_some(),
+                uia_res,
+                classic || uia_res
+            );
+            debug_line(&info);
         }
-        if let Some(det) = uia {
-            return det.focused_is_password();
+        classic || uia_res
+    }
+
+    fn debug_enabled() -> bool {
+        std::env::var_os("JINMAIMAI_PRIVACY_DEBUG").is_some()
+    }
+
+    fn debug_line(msg: &str) {
+        use std::io::Write;
+        let path = std::env::var_os("APPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default()
+            .join("jinmaimai")
+            .join("privacy-debug.log");
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
         }
-        false
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "{}", msg);
+        }
     }
 }
 

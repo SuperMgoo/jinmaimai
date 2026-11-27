@@ -1,6 +1,6 @@
 [package]
 name = "jinmaimai"
-version = "1.0.1"
+version = "1.0.2"
 description = "金麦麦 · 桌面打字小猫与鼠标陪玩"
 authors = ["SuperMgoo"]
 edition = "2021"
@@ -45,10 +45,12 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_Registry",
   "Win32_System_Threading",
 ] }
+windows-core = "0.58"
 windows = { version = "0.58", features = [
   "Win32_Foundation",
   "Win32_System_Com",
   "Win32_UI_Accessibility",
+  "implement",
 ] }
 
 [profile.release]
