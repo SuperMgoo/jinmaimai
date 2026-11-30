@@ -146,10 +146,10 @@ function renderBreedPills(): void {
 }
 
 function updateScaleSliderVisual(scaleVal: number): void {
-  const pctNum = Math.round(Math.max(20, Math.min(150, scaleVal * 100)));
+  const pctNum = Math.round(Math.max(20, Math.min(100, scaleVal * 100)));
   if (scaleSliderEl) {
     scaleSliderEl.value = String(pctNum);
-    const fillPct = ((pctNum - 20) / (150 - 20)) * 100;
+    const fillPct = ((pctNum - 20) / (100 - 20)) * 100;
     scaleSliderEl.style.setProperty('--pct', `${fillPct.toFixed(1)}%`);
   }
   if (scaleValueEl) {
@@ -585,13 +585,13 @@ async function bootstrap(): Promise<void> {
     });
     scaleSliderEl.addEventListener('input', () => {
       sliderDragging = true;
-      const nextScale = Math.max(0.2, Math.min(1.5, Number(scaleSliderEl.value) / 100));
+      const nextScale = Math.max(0.2, Math.min(1.0, Number(scaleSliderEl.value) / 100));
       updateScaleSliderVisual(nextScale);
       engine.setRenderScale(nextScale);
     });
     const commitSliderScale = () => {
       sliderDragging = false;
-      const nextScale = Math.max(0.2, Math.min(1.5, Number(scaleSliderEl.value) / 100));
+      const nextScale = Math.max(0.2, Math.min(1.0, Number(scaleSliderEl.value) / 100));
       void applySettingsPatch({ scale: nextScale });
     };
     scaleSliderEl.addEventListener('change', commitSliderScale);
@@ -638,7 +638,7 @@ async function bootstrap(): Promise<void> {
 
   await listen<number>('kuro-scale-preview', (ev) => {
     if (typeof ev.payload === 'number' && Number.isFinite(ev.payload)) {
-      engine.setRenderScale(Math.max(0.2, Math.min(1.5, ev.payload)));
+      engine.setRenderScale(Math.max(0.2, Math.min(1.0, ev.payload)));
     }
   });
 

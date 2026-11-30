@@ -112,7 +112,7 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
     let obs_hide_pet = CheckMenuItem::with_id(
         app,
         "obs_hide_pet",
-        "仅 OBS 显示（隐藏桌面猫）",
+        "仅 OBS 显示（隐藏桌面金麦麦）",
         true,
         initial.obs_enabled && initial.obs_hide_pet,
         None::<&str>,
@@ -143,19 +143,17 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
     let scale_50 = MenuItem::with_id(app, "scale_50", "50%（小巧）", true, None::<&str>)?;
     let scale_75 = MenuItem::with_id(app, "scale_75", "75%（适中）", true, None::<&str>)?;
     let scale_100 = MenuItem::with_id(app, "scale_100", "100%（默认）", true, None::<&str>)?;
-    let scale_125 = MenuItem::with_id(app, "scale_125", "125%（偏大）", true, None::<&str>)?;
-    let scale_150 = MenuItem::with_id(app, "scale_150", "150%（大号）", true, None::<&str>)?;
     let scale_menu = Submenu::with_items(
         app,
         "缩放大小",
         true,
-        &[&scale_25, &scale_50, &scale_75, &scale_100, &scale_125, &scale_150],
+        &[&scale_25, &scale_50, &scale_75, &scale_100],
     )?;
 
     let kb_65 = MenuItem::with_id(app, "kb_65", "65% 紧凑键盘", true, None::<&str>)?;
     let kb_108 = MenuItem::with_id(app, "kb_108", "108 键全尺寸（含小键盘）", true, None::<&str>)?;
     let kb_sep = PredefinedMenuItem::separator(app)?;
-    let kb_cat = MenuItem::with_id(app, "kb_cat", "面向猫咪（180° 真实视角）", true, None::<&str>)?;
+    let kb_cat = MenuItem::with_id(app, "kb_cat", "金麦麦视角（180° 真实视角）", true, None::<&str>)?;
     let kb_viewer = MenuItem::with_id(app, "kb_viewer", "面向观众（正向字母易读）", true, None::<&str>)?;
     let kb_menu = Submenu::with_items(
         app,
@@ -546,8 +544,6 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
                 "scale_50" => apply_scale_and_save(app, 0.5),
                 "scale_75" => apply_scale_and_save(app, 0.75),
                 "scale_100" => apply_scale_and_save(app, 1.0),
-                "scale_125" => apply_scale_and_save(app, 1.25),
-                "scale_150" => apply_scale_and_save(app, 1.5),
                 "kb_65" => apply_keyboard_layout_and_save(app, "65"),
                 "kb_108" => apply_keyboard_layout_and_save(app, "108"),
                 "kb_cat" => apply_keyboard_orientation_and_save(app, "cat"),

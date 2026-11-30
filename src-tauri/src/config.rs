@@ -209,7 +209,13 @@ fn legacy_config_path() -> Option<PathBuf> {
 }
 
 fn normalize_loaded_settings(mut parsed: AppSettings) -> AppSettings {
-    parsed.scale = parsed.scale.clamp(0.20, 1.50);
+    // 上限就是 100%：旧 KuroCat 设置里可能存着 1.25/1.5，读进来时统一压回 1.0，
+    // 避免「设置里是 150%、桌面上却只有 100%」这种前后不一致。
+    parsed.scale = if parsed.scale <= 0.0 {
+        1.0
+    } else {
+        parsed.scale.clamp(0.20, 1.00)
+    };
     parsed.tail_key_mode = normalize_tail_key_mode(&parsed.tail_key_mode);
     parsed.tail_key_ids = normalize_tail_key_ids(&parsed.tail_key_ids);
     // 内置小黑猫已下线：金麦麦沿用旧 id dafeiyu，旧品种与 black 一律迁移到金麦麦。

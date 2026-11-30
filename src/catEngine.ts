@@ -253,7 +253,7 @@ export class JinMaiMaiEngine {
   }
 
   public setRenderScale(scale: number): void {
-    this.renderScale = Math.max(0.2, Math.min(1.5, scale));
+    this.renderScale = Math.max(0.2, Math.min(1.0, scale));
     this.wakeRendering();
   }
 
