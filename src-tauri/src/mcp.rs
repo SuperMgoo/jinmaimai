@@ -143,12 +143,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "update_settings",
-            "description": "Update JinMaiMai desktop pet settings live (scale 0.2-1.0, showKeyBubbles, soundEnabled, alwaysOnTop, clickThroughLocked, catBreed, keyboardLayout 65|108, keyboardOrientation cat|viewer, tailKeyMode smart|custom|edge|off, tailKeyIds string[], autostart).",
+            "description": "Update JinMaiMai desktop pet settings live (scale 0.2-1.0, opacity 0.2-1.0, showKeyBubbles, soundEnabled, alwaysOnTop, clickThroughLocked, catBreed, keyboardLayout 65|108, keyboardOrientation cat|viewer, tailKeyMode smart|custom|edge|off, tailKeyIds string[], autostart).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "catBreed": { "type": "string" },
                     "scale": { "type": "number", "minimum": 0.2, "maximum": 1.0 },
+                    "opacity": { "type": "number", "minimum": 0.2, "maximum": 1.0, "description": "Window opacity as a fraction (0.2-1.0) or percent (20-100)." },
                     "keyboardLayout": { "type": "string", "enum": ["65", "108"] },
                     "keyboardOrientation": { "type": "string", "enum": ["cat", "viewer"] },
                     "tailKeyMode": { "type": "string", "enum": ["smart", "custom", "edge", "off"] },
@@ -284,6 +285,9 @@ fn execute_tool(name: &str, args: &Value, on_change: &dyn Fn()) -> Value {
             }
             if let Some(scale) = args.get("scale").and_then(|v| v.as_f64()) {
                 s.scale = scale.clamp(0.20, 1.00);
+            }
+            if let Some(opacity) = args.get("opacity").and_then(|v| v.as_f64()) {
+                s.opacity = crate::config::normalize_opacity_value(opacity);
             }
             if let Some(layout) = args.get("keyboardLayout").and_then(|v| v.as_str()) {
                 s.keyboard_layout = crate::config::normalize_keyboard_layout(layout);

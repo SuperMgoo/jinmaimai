@@ -14,6 +14,7 @@ interface AppSettings {
   x: number | null;
   y: number | null;
   scale: number;
+  opacity?: number;
   alwaysOnTop: boolean;
   clickThroughLocked: boolean;
   showKeyBubbles: boolean;
@@ -78,6 +79,7 @@ let settings: AppSettings = {
 
 let catList: CatSkinConfig[] = [...DEFAULT_BUILTIN_CATS];
 let sliderDragging = false;
+let opacitySliderDragging = false;
 let currentAppVersion = '1.0.1';
 
 type MenuTabId = 'companion' | 'keyboard' | 'system';
@@ -89,6 +91,8 @@ const tabBodyEl = document.getElementById('menu-tab-body') as HTMLDivElement | n
 const breedPillsEl = document.getElementById('breed-pills') as HTMLDivElement | null;
 const scaleSliderEl = document.getElementById('scale-slider') as HTMLInputElement;
 const scaleValueEl = document.getElementById('scale-value') as HTMLButtonElement;
+const opacitySliderEl = document.getElementById('opacity-slider') as HTMLInputElement | null;
+const opacityValueEl = document.getElementById('opacity-value') as HTMLButtonElement | null;
 const tailModeBadgeEl = document.getElementById('tail-mode-badge') as HTMLSpanElement;
 const tailKeysCountEl = document.getElementById('tail-keys-count') as HTMLSpanElement;
 const btnObsHideEl = document.getElementById('btn-obs-hide') as HTMLDivElement | null;
@@ -122,6 +126,22 @@ function updateScaleSliderVisual(scaleVal: number): void {
   }
   if (scaleValueEl) {
     scaleValueEl.textContent = `${pctNum}%`;
+  }
+}
+
+function updateOpacitySliderVisual(value: number | undefined): void {
+  const frac =
+    typeof value === 'number' && Number.isFinite(value)
+      ? Math.min(1, Math.max(0.2, value))
+      : 1;
+  const pctNum = Math.round(frac * 100);
+  if (opacitySliderEl) {
+    opacitySliderEl.value = String(pctNum);
+    const fillPct = ((pctNum - 20) / (100 - 20)) * 100;
+    opacitySliderEl.style.setProperty('--p', `${fillPct.toFixed(1)}%`);
+  }
+  if (opacityValueEl) {
+    opacityValueEl.textContent = `${pctNum}%`;
   }
 }
 
@@ -225,6 +245,9 @@ function syncUI(): void {
 
   if (!sliderDragging) {
     updateScaleSliderVisual(settings.scale);
+  }
+  if (!opacitySliderDragging) {
+    updateOpacitySliderVisual(settings.opacity);
   }
 
   const kbLayout: KeyboardLayoutId = settings.keyboardLayout === '108' ? '108' : '65';
@@ -451,6 +474,36 @@ async function bootstrap(): Promise<void> {
       sliderDragging = false;
       updateScaleSliderVisual(1.0);
       void applySettingsPatch({ scale: 1.0 });
+    });
+  }
+
+  if (opacitySliderEl) {
+    opacitySliderEl.addEventListener('pointerdown', () => {
+      opacitySliderDragging = true;
+    });
+    opacitySliderEl.addEventListener('input', () => {
+      opacitySliderDragging = true;
+      const nextOpacity = Math.max(0.2, Math.min(1.0, Number(opacitySliderEl.value) / 100));
+      updateOpacitySliderVisual(nextOpacity);
+      void invoke('preview_opacity', { opacity: nextOpacity });
+    });
+    const commitOpacity = () => {
+      opacitySliderDragging = false;
+      const nextOpacity = Math.max(0.2, Math.min(1.0, Number(opacitySliderEl.value) / 100));
+      void applySettingsPatch({ opacity: nextOpacity });
+    };
+    opacitySliderEl.addEventListener('change', commitOpacity);
+    opacitySliderEl.addEventListener('pointerup', () => {
+      opacitySliderDragging = false;
+    });
+  }
+
+  if (opacityValueEl) {
+    opacityValueEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      opacitySliderDragging = false;
+      updateOpacitySliderVisual(1.0);
+      void applySettingsPatch({ opacity: 1.0 });
     });
   }
 

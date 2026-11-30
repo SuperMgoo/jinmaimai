@@ -62,6 +62,20 @@ pub fn default_tail_key_mode() -> String {
     "smart".to_string()
 }
 
+pub fn default_opacity() -> f64 {
+    1.0
+}
+
+/// 透明度只接受 20%–100%。兼容旧配置的两种写法：
+/// `0.2..=1.0` 的小数，以及 `20..=100` 的百分数（>1 的一律按百分数折算）。
+pub fn normalize_opacity_value(raw: f64) -> f64 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return 1.0;
+    }
+    let as_fraction = if raw > 1.0 && raw <= 100.0 { raw / 100.0 } else { raw };
+    as_fraction.clamp(0.20, 1.00)
+}
+
 pub fn normalize_tail_key_mode(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "custom" => "custom".to_string(),
@@ -112,6 +126,8 @@ pub struct AppSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_display_id: Option<String>,
     pub scale: f64,
+    #[serde(default = "default_opacity")]
+    pub opacity: f64,
     pub always_on_top: bool,
     pub click_through_locked: bool,
     pub show_key_bubbles: bool,
@@ -151,6 +167,7 @@ impl Default for AppSettings {
             #[cfg(windows)]
             windows_display_id: None,
             scale: 1.0,
+            opacity: 1.0,
             always_on_top: true,
             click_through_locked: false,
             show_key_bubbles: true,
@@ -216,6 +233,7 @@ fn normalize_loaded_settings(mut parsed: AppSettings) -> AppSettings {
     } else {
         parsed.scale.clamp(0.20, 1.00)
     };
+    parsed.opacity = normalize_opacity_value(parsed.opacity);
     parsed.tail_key_mode = normalize_tail_key_mode(&parsed.tail_key_mode);
     parsed.tail_key_ids = normalize_tail_key_ids(&parsed.tail_key_ids);
     // 内置小黑猫已下线：金麦麦沿用旧 id dafeiyu，旧品种与 black 一律迁移到金麦麦。

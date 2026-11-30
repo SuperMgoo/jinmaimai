@@ -18,6 +18,7 @@ interface AppSettings {
   x: number | null;
   y: number | null;
   scale: number;
+  opacity?: number;
   alwaysOnTop: boolean;
   clickThroughLocked: boolean;
   showKeyBubbles: boolean;
@@ -95,6 +96,7 @@ let settings: AppSettings = {
   x: null,
   y: null,
   scale: 1,
+  opacity: 1,
   alwaysOnTop: true,
   clickThroughLocked: false,
   showKeyBubbles: true,
@@ -157,6 +159,14 @@ function updateScaleSliderVisual(scaleVal: number): void {
   }
 }
 
+/** 整体不透明度：只作用于角色画布，右键菜单与提示条保持不透明。 */
+function applyPetOpacity(value: number | undefined): void {
+  const pct = typeof value === "number" && Number.isFinite(value)
+    ? Math.min(1, Math.max(0.2, value))
+    : 1;
+  canvas.style.opacity = String(pct);
+}
+
 function syncMenuUI(): void {
   const setCheck = (id: string, on: boolean) => {
     const el = document.getElementById(id);
@@ -173,6 +183,7 @@ function syncMenuUI(): void {
   if (!sliderDragging) {
     updateScaleSliderVisual(settings.scale);
   }
+  applyPetOpacity(settings.opacity);
 
   const kbLayout: KeyboardLayoutId = settings.keyboardLayout === '108' ? '108' : '65';
   const kbOrient: KeyboardOrientation = settings.keyboardOrientation === 'viewer' ? 'viewer' : 'cat';
@@ -639,6 +650,12 @@ async function bootstrap(): Promise<void> {
   await listen<number>('kuro-scale-preview', (ev) => {
     if (typeof ev.payload === 'number' && Number.isFinite(ev.payload)) {
       engine.setRenderScale(Math.max(0.2, Math.min(1.0, ev.payload)));
+    }
+  });
+
+  await listen<number>('kuro-opacity-preview', (ev) => {
+    if (typeof ev.payload === 'number' && Number.isFinite(ev.payload)) {
+      applyPetOpacity(ev.payload);
     }
   });
 

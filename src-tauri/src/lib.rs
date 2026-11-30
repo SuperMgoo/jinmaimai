@@ -290,6 +290,7 @@ fn get_mcp_config(state: State<'_, AppState>) -> String {
 #[tauri::command]
 fn update_settings(app: AppHandle, state: State<'_, AppState>, mut patch: AppSettings) -> AppSettings {
     patch.scale = patch.scale.clamp(0.20, 1.00);
+    patch.opacity = crate::config::normalize_opacity_value(patch.opacity);
     let clean_breed = sanitize_cat_id(&patch.cat_breed);
     patch.cat_breed = if cat_exists(&clean_breed) {
         clean_breed
@@ -639,6 +640,12 @@ fn open_tail_picker_from_menu(app: AppHandle) {
 fn preview_scale(app: AppHandle, scale: f64) {
     let clamped = scale.clamp(0.20, 1.00);
     let _ = app.emit("kuro-scale-preview", clamped);
+}
+
+#[tauri::command]
+fn preview_opacity(app: AppHandle, opacity: f64) {
+    let clamped = crate::config::normalize_opacity_value(opacity);
+    let _ = app.emit("kuro-opacity-preview", clamped);
 }
 
 #[tauri::command]
@@ -2180,6 +2187,7 @@ pub fn run() {
             close_context_menu,
             open_tail_picker_from_menu,
             preview_scale,
+            preview_opacity,
             set_menu_open,
             set_dragging,
             set_update_banner_open,

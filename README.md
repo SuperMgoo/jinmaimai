@@ -23,8 +23,8 @@
 | --- | --- |
 | Windows 11 x64 | 已验证 |
 | Windows 10 x64 | 理论可用，未逐台验证 |
-| Windows 7 SP1 x64 | 暂未提供专用安装包 |
-| macOS 10.15+ | 代码保留跨平台分支，尚未实机验证 |
+| Windows 7 SP1 x64 | 已测试可用（提供免安装便携包，内置 WebView2 运行时） |
+| macOS 10.15+ | 已测试可用 |
 | Linux | 代码保留，未验证 |
 
 Windows 需要 [WebView2 运行时](https://developer.microsoft.com/microsoft-edge/webview2/)（Windows 11 已内置，Windows 10 多数已随 Edge 安装）。
