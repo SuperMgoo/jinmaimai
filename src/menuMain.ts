@@ -389,12 +389,17 @@ async function triggerManualUpdateCheck(): Promise<void> {
     const info = await invoke<UpdateInfo>('check_for_update');
     if (info.hasUpdate) {
       if (hint) {
-        hint.textContent = `发现 v${info.latestVersion}`;
+        hint.textContent = `发现 v${info.latestVersion}，看主窗口气泡`;
         hint.classList.add('copied');
       }
-      if (info.releaseUrl) {
-        void invoke('open_release_page', { url: info.releaseUrl });
-      }
+      // 交给主窗口的「立即更新」气泡接管下载/校验/安装，菜单不再直接弹浏览器。
+      void invoke('show_update_available', { info });
+      setTimeout(() => {
+        if (hint) {
+          hint.textContent = DEFAULT_UPDATE_HINT;
+          hint.classList.remove('copied');
+        }
+      }, 2600);
     } else if (hint) {
       hint.textContent = `已经是最新 v${info.currentVersion}`;
       setTimeout(() => {

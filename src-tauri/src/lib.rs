@@ -693,6 +693,13 @@ fn open_release_page(url: String) {
     updater::open_url_in_browser(&url);
 }
 
+/// 菜单窗口手动检查到新版后调用：把「有新版本」推给主窗口气泡，
+/// 由气泡上的「立即更新」走下载 → 校验 → 安装，而不是直接开浏览器。
+#[tauri::command]
+fn show_update_available(app: AppHandle, info: updater::UpdateInfo) {
+    updater::emit_available(&app, info);
+}
+
 /// 记住「跳过此版本」：只影响后台自动提示，手动检查更新仍会显示。
 #[tauri::command]
 fn skip_update_version(app: AppHandle, state: State<'_, AppState>, version: String) -> AppSettings {
@@ -2215,6 +2222,7 @@ pub fn run() {
             check_for_update,
             install_update,
             open_release_page,
+            show_update_available,
             skip_update_version,
             quit_app,
         ])

@@ -167,10 +167,19 @@ fn select_asset<'a>(assets: &'a [GhAsset], install_kind: &str) -> Option<&'a GhA
                     .iter()
                     .find(|a| a.name.to_ascii_lowercase().ends_with("-setup.exe"))
             }),
-        "windows-win7" => assets.iter().find(|a| {
-            let n = a.name.to_ascii_lowercase();
-            n.contains("win7") && n.ends_with(".zip")
-        }),
+        "windows-win7" => assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.contains("win7") && n.ends_with(".exe")
+            })
+            .or_else(|| {
+                // 老版本只认 win7 的 zip 整包（解压后手动覆盖），保留作兜底。
+                assets.iter().find(|a| {
+                    let n = a.name.to_ascii_lowercase();
+                    n.contains("win7") && n.ends_with(".zip")
+                })
+            }),
         "macos-app" => assets
             .iter()
             .find(|a| a.name.to_ascii_lowercase().ends_with("-macos-universal.app.tar.gz"))
@@ -429,10 +438,13 @@ mod winhttp_client {
     /// Performs a native WinHTTP GET request (no PowerShell / curl child process),
     /// streaming response chunks into `on_chunk`. Supports Win7 SP1 through Win11
     /// and honors system / PAC proxies automatically.
+    /// `connect_timeout_ms` 控制建连/发送阶段的最长等待：国内访问 github.com 常见
+    /// 「TCP 连得上但一直不返回」的情况，检查更新源时给它更短的预算，好快速换源。
     pub fn get_stream(
         url: &str,
         user_agent: &str,
         extra_headers: Option<&str>,
+        connect_timeout_ms: i32,
         receive_timeout_ms: i32,
         mut on_chunk: impl FnMut(&[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
@@ -468,7 +480,13 @@ mod winhttp_client {
         let session = Handle(session_raw);
 
         unsafe {
-            let _ = WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, receive_timeout_ms);
+            let _ = WinHttpSetTimeouts(
+                session.0,
+                connect_timeout_ms,
+                connect_timeout_ms,
+                30_000,
+                receive_timeout_ms,
+            );
             let mut protocols =
                 WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
             if WinHttpSetOption(
@@ -597,20 +615,22 @@ mod winhttp_client {
 #[cfg(windows)]
 fn fetch_latest_release_json() -> Result<String, String> {
     let ua = format!("JinMaiMai/{}", CURRENT_VERSION);
-    // 首选静态清单（非 API 路径），兜底官方 API。任何一源能解析成 release 形状即采用。
+    // 国内网络下 api.github.com 通常稳定可达，而 github.com 的资产/静态路径经常被卡住，
+    // 所以先用 API（配额单机 6 小时一次，够用），失败再用 release 上的静态 latest.json。
+    // 清单只走官方域名，不经过第三方镜像，避免清单本身被替换。
     let sources: [(&str, &str); 2] = [
-        (REPO_LATEST_JSON, "Cache-Control: no-cache\r\n"),
         (
             REPO_API_LATEST,
             "Accept: application/vnd.github+json\r\nCache-Control: no-cache\r\n",
         ),
+        (REPO_LATEST_JSON, "Cache-Control: no-cache\r\n"),
     ];
     let mut failures: Vec<String> = Vec::new();
 
     for (url, headers) in sources {
         let mut body = Vec::with_capacity(8192);
         let label = url_host(url);
-        let fetch_res = winhttp_client::get_stream(url, &ua, Some(headers), 20_000, |chunk| {
+        let fetch_res = winhttp_client::get_stream(url, &ua, Some(headers), 8_000, 20_000, |chunk| {
             if body.len() + chunk.len() > 2 * 1024 * 1024 {
                 return Err("更新接口响应过大".to_string());
             }
@@ -652,9 +672,10 @@ fn fetch_latest_release_json() -> Result<String, String> {
         "curl"
     };
     let ua = format!("User-Agent: JinMaiMai/{}", CURRENT_VERSION);
+    // 与 Windows 侧同序：官方 API 优先，静态 latest.json 兜底。
     let sources: [(&str, &str); 2] = [
-        (REPO_LATEST_JSON, "Cache-Control: no-cache"),
         (REPO_API_LATEST, "Accept: application/vnd.github+json"),
+        (REPO_LATEST_JSON, "Cache-Control: no-cache"),
     ];
     let mut failures: Vec<String> = Vec::new();
 
@@ -734,7 +755,7 @@ pub fn check_latest_update() -> Result<UpdateInfo, String> {
     })
 }
 
-fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, info: Option<UpdateInfo>) {
+pub fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, info: Option<UpdateInfo>) {
     let _ = app.emit(
         "kuro-update-status",
         UpdateProgressEvent {
@@ -743,6 +764,13 @@ fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, info:
             info,
         },
     );
+}
+
+/// 手动检查更新时把「有新版本」推给主窗口，让气泡里的「立即更新」负责下载安装，
+/// 而不是像旧版本那样直接开浏览器跳发布页。
+pub fn emit_available(app: &AppHandle, info: UpdateInfo) {
+    let latest = info.latest_version.clone();
+    emit_progress(app, "available", format!("发现新版本 v{}", latest), Some(info));
 }
 
 pub fn open_url_in_browser(url: &str) {
@@ -777,6 +805,9 @@ pub fn open_url_in_browser(url: &str) {
 
 #[cfg(windows)]
 const RESTART_MARKER: &str = "\u{1}restart:";
+/// 服务器不认 `Range` 直接回整包时的错误片段：同一地址立刻重下一次即可，不必等下一轮。
+#[cfg(windows)]
+const RESUME_IGNORED_FRAGMENT: &str = "断点续传范围";
 
 #[cfg(windows)]
 enum DownloadAttemptError {
@@ -893,7 +924,7 @@ fn download_attempt(
     let mut sample_bytes: u64 = resume_len;
 
     let download_res =
-        winhttp_client::get_stream(url, &ua, range_header.as_deref(), 180_000, |chunk| {
+        winhttp_client::get_stream(url, &ua, range_header.as_deref(), 12_000, 180_000, |chunk| {
             let combined = resume_len + downloaded + chunk.len() as u64;
             if let Some(total) = expected_size {
                 // 服务器忽略 Range 直接回整包时，追加会越过总长度；立刻停手并丢弃重下。
@@ -988,18 +1019,19 @@ fn download_and_verify_windows(
         .as_deref()
         .filter(|s| !s.trim().is_empty());
 
-    // 直连两次；只有能核对 SHA-256 时，失败后才允许走第三方镜像，避免被换包。
-    let mut candidates: Vec<(String, String)> = vec![
-        ("直连".to_string(), url.to_string()),
-        ("直连重试".to_string(), url.to_string()),
-    ];
+    // 国内直连 github.com 常见「连得上但长时间不回包」，所以直连只试一次就换镜像，
+    // 最后再给直连一次机会。只有能核对 SHA-256 时才启用第三方镜像，避免被换包。
+    let mut candidates: Vec<(String, String)> = vec![("直连".to_string(), url.to_string())];
     if expected_sha.is_some() {
         for (idx, prefix) in DOWNLOAD_MIRROR_PREFIXES.iter().enumerate() {
-            if candidates.len() >= MAX_DOWNLOAD_ATTEMPTS {
+            if candidates.len() + 1 >= MAX_DOWNLOAD_ATTEMPTS {
                 break;
             }
             candidates.push((format!("镜像 {}", idx + 1), format!("{}{}", prefix, url)));
         }
+    }
+    if candidates.len() < MAX_DOWNLOAD_ATTEMPTS {
+        candidates.push(("直连重试".to_string(), url.to_string()));
     }
 
     let mut last_error = String::new();
@@ -1025,18 +1057,37 @@ fn download_and_verify_windows(
                 Some(info.clone()),
             );
         }
-        match download_attempt(
-            info,
-            candidate_url,
-            dest,
-            &part_path,
-            expected_sha,
-            &mut on_progress,
-        ) {
-            Ok(()) => return Ok(()),
-            Err(DownloadAttemptError::Transient(msg))
-            | Err(DownloadAttemptError::Discard(msg)) => {
-                last_error = format!("{}：{}", label, msg);
+        // 一个地址最多试两次：第二次只为「镜像不认 Range」这种不必换源的情况重来。
+        let mut tries_for_candidate = 0;
+        loop {
+            tries_for_candidate += 1;
+            match download_attempt(
+                info,
+                candidate_url,
+                dest,
+                &part_path,
+                expected_sha,
+                &mut on_progress,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(DownloadAttemptError::Transient(msg)) => {
+                    last_error = format!("{}：{}", label, msg);
+                    break;
+                }
+                Err(DownloadAttemptError::Discard(msg)) => {
+                    last_error = format!("{}：{}", label, msg);
+                    if msg.contains(RESUME_IGNORED_FRAGMENT) && tries_for_candidate == 1 {
+                        // .part 已被丢掉，同一地址立刻从头下，不白占一个候选名额。
+                        emit_progress(
+                            app,
+                            "downloading",
+                            format!("{}不支持断点续传，正在重新下载…", label),
+                            Some(info.clone()),
+                        );
+                        continue;
+                    }
+                    break;
+                }
             }
         }
     }
@@ -1052,19 +1103,23 @@ fn download_and_verify_windows(
 fn install_windows_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), String> {
     use std::process::Command;
 
-    if info.install_kind == "windows-win7"
-        || info
-            .asset_name
-            .as_deref()
-            .map(|n| n.to_ascii_lowercase().ends_with(".zip"))
-            .unwrap_or(false)
+    // 兼容老的 win7 整包（zip）：只能开浏览器，用户解压后手动覆盖 JinMaiMai.exe。
+    // 新版本发布的是 win7 裸 exe，会走下面的原子替换，跟便携版一样自动更新。
+    if info
+        .asset_name
+        .as_deref()
+        .map(|n| n.to_ascii_lowercase().ends_with(".zip"))
+        .unwrap_or(false)
     {
         let target_url = info.download_url.as_deref().unwrap_or(&info.release_url);
         open_url_in_browser(target_url);
         emit_progress(
             app,
             "up_to_date",
-            format!("已在浏览器打开 v{} Win7 兼容整合包下载页", info.latest_version),
+            format!(
+                "已在浏览器打开 v{} Win7 整合包下载页，解压后覆盖 JinMaiMai.exe",
+                info.latest_version
+            ),
             Some(info.clone()),
         );
         return Ok(());
@@ -1520,6 +1575,32 @@ mod tests {
     }
 
     #[test]
+    fn win7_prefers_bare_exe_for_auto_update() {
+        fn asset(name: &str, size: Option<u64>) -> GhAsset {
+            GhAsset {
+                name: name.to_string(),
+                browser_download_url: format!("https://github.com/SuperMgoo/jinmaimai/releases/download/v1.0.4/{}", name),
+                size,
+                digest: None,
+            }
+        }
+
+        let assets = vec![
+            asset("JinMaiMai_1.0.4_win7_x64.zip", None),
+            asset("JinMaiMai_1.0.4_win7_x64.exe", Some(4_342_272)),
+        ];
+        let picked = select_asset(&assets, "windows-win7").expect("应选中 win7 裸 exe");
+        assert!(
+            picked.name.ends_with(".exe"),
+            "同时有裸 exe 与 zip 时应优先裸 exe，才能走原子替换自动更新"
+        );
+
+        let only_zip = vec![asset("JinMaiMai_1.0.4_win7_x64.zip", None)];
+        let fallback = select_asset(&only_zip, "windows-win7").expect("应退回 zip 整包");
+        assert!(fallback.name.ends_with(".zip"));
+    }
+
+    #[test]
     #[cfg(windows)]
     #[ignore = "下载 GitHub 上真实的 v1.0.2 安装包（约 2 MB，需联网）"]
     fn download_resumes_from_partial_file() {
@@ -1555,6 +1636,7 @@ mod tests {
                 url,
                 "JinMaiMai-update-test",
                 Some(&format!("Range: bytes=0-{}\r\n", resume_bytes - 1)),
+                15_000,
                 60_000,
                 |chunk| f.write_all(chunk).map_err(|e| e.to_string()),
             )
