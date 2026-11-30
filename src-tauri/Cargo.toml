@@ -1,6 +1,6 @@
 [package]
 name = "jinmaimai"
-version = "1.0.2"
+version = "1.0.3"
 description = "金麦麦 · 桌面打字小猫与鼠标陪玩"
 authors = ["SuperMgoo"]
 edition = "2021"

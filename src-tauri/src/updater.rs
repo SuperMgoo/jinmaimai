@@ -4,6 +4,15 @@ use tauri::{AppHandle, Emitter};
 
 const REPO_API_LATEST: &str = "https://api.github.com/repos/SuperMgoo/jinmaimai/releases/latest";
 const REPO_RELEASES_PAGE: &str = "https://github.com/SuperMgoo/jinmaimai/releases/latest";
+/// 静态更新清单：CI 在发版时挂到 release 上的 `latest.json` 资产。
+/// 走 `releases/latest/download/...` 这条非 API 路径，不消耗 GitHub 匿名 API 配额，
+/// 也不会被共享出口 IP 的 60 次/小时限流连坐；资产缺失时自动退回 api.github.com。
+const REPO_LATEST_JSON: &str =
+    "https://github.com/SuperMgoo/jinmaimai/releases/latest/download/latest.json";
+/// 直连下载失败时的镜像前缀（后面直接拼接原始 GitHub 资产地址）。
+/// 只有在能核对 SHA-256 时才会启用，避免第三方镜像把安装包换掉。
+const DOWNLOAD_MIRROR_PREFIXES: &[&str] = &["https://ghfast.top/", "https://ghproxy.net/"];
+const MAX_DOWNLOAD_ATTEMPTS: usize = 4; // 直连 2 次 + 镜像 2 次
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -68,6 +77,24 @@ fn extract_sha256(digest: &Option<String>) -> Option<String> {
         Some(hex)
     } else {
         None
+    }
+}
+
+/// 只取更新源的主机名，错误提示里够用，也不至于把一长串 URL 塞进气泡。
+fn url_host(url: &str) -> String {
+    url.split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .map(|host| host.to_string())
+        .unwrap_or_else(|| url.to_string())
+}
+
+/// GitHub 匿名接口的 403/429 基本都是限流，提示里说清楚，免得用户以为断网。
+fn describe_check_error(err: &str) -> String {
+    if err.contains("HTTP 403") || err.contains("HTTP 429") {
+        format!("{}（GitHub 接口限流，稍后会自动重试）", err)
+    } else {
+        err.to_string()
     }
 }
 
@@ -570,26 +597,49 @@ mod winhttp_client {
 #[cfg(windows)]
 fn fetch_latest_release_json() -> Result<String, String> {
     let ua = format!("JinMaiMai/{}", CURRENT_VERSION);
-    let mut body = Vec::with_capacity(8192);
-    winhttp_client::get_stream(
-        REPO_API_LATEST,
-        &ua,
-        Some("Accept: application/vnd.github+json\r\n"),
-        20_000,
-        |chunk| {
+    // 首选静态清单（非 API 路径），兜底官方 API。任何一源能解析成 release 形状即采用。
+    let sources: [(&str, &str); 2] = [
+        (REPO_LATEST_JSON, "Cache-Control: no-cache\r\n"),
+        (
+            REPO_API_LATEST,
+            "Accept: application/vnd.github+json\r\nCache-Control: no-cache\r\n",
+        ),
+    ];
+    let mut failures: Vec<String> = Vec::new();
+
+    for (url, headers) in sources {
+        let mut body = Vec::with_capacity(8192);
+        let label = url_host(url);
+        let fetch_res = winhttp_client::get_stream(url, &ua, Some(headers), 20_000, |chunk| {
             if body.len() + chunk.len() > 2 * 1024 * 1024 {
                 return Err("更新接口响应过大".to_string());
             }
             body.extend_from_slice(chunk);
             Ok(())
-        },
-    )?;
+        });
 
-    let text = String::from_utf8_lossy(&body).trim().to_string();
-    if text.is_empty() {
-        return Err("GitHub 返回空响应".to_string());
+        match fetch_res {
+            Ok(()) => {
+                let text = String::from_utf8_lossy(&body).trim().to_string();
+                if text.is_empty() {
+                    failures.push(format!("{}: 空响应", label));
+                    continue;
+                }
+                // 代理门户页可能用 200 回一段 HTML，确认能解析才采信。
+                if serde_json::from_str::<GhRelease>(&text).is_ok() {
+                    return Ok(text);
+                }
+                failures.push(format!("{}: 返回内容不是有效的版本清单", label));
+            }
+            Err(err) => failures.push(format!("{}: {}", label, describe_check_error(&err))),
+        }
     }
-    Ok(text)
+
+    Err(format!(
+        "检查新版本失败（已尝试 {} 个更新源）：{}",
+        sources.len(),
+        failures.join("；")
+    ))
 }
 
 #[cfg(not(windows))]
@@ -601,36 +651,57 @@ fn fetch_latest_release_json() -> Result<String, String> {
     } else {
         "curl"
     };
-    let output = Command::new(curl_bin)
-        .args([
-            "-fsSL",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "20",
-            "-H",
-            &format!("User-Agent: JinMaiMai/{}", CURRENT_VERSION),
-            "-H",
-            "Accept: application/vnd.github+json",
-            REPO_API_LATEST,
-        ])
-        .output()
-        .map_err(|e| format!("无法调用 curl 检查更新: {}", e))?;
+    let ua = format!("User-Agent: JinMaiMai/{}", CURRENT_VERSION);
+    let sources: [(&str, &str); 2] = [
+        (REPO_LATEST_JSON, "Cache-Control: no-cache"),
+        (REPO_API_LATEST, "Accept: application/vnd.github+json"),
+    ];
+    let mut failures: Vec<String> = Vec::new();
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            "连接 GitHub 检查更新失败，请检查网络或代理".to_string()
-        } else {
-            format!("检查更新失败: {}", stderr)
-        });
+    for (url, accept) in sources {
+        let label = url_host(url);
+        let output = Command::new(curl_bin)
+            .args([
+                "-fsSL",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "20",
+                "-H",
+                &ua,
+                "-H",
+                accept,
+                url,
+            ])
+            .output()
+            .map_err(|e| format!("无法调用 curl 检查更新: {}", e))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            failures.push(if stderr.is_empty() {
+                format!("{}: 连接失败", label)
+            } else {
+                format!("{}: {}", label, describe_check_error(&stderr))
+            });
+            continue;
+        }
+
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if text.is_empty() {
+            failures.push(format!("{}: 空响应", label));
+            continue;
+        }
+        if serde_json::from_str::<GhRelease>(&text).is_ok() {
+            return Ok(text);
+        }
+        failures.push(format!("{}: 返回内容不是有效的版本清单", label));
     }
 
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if text.is_empty() {
-        return Err("GitHub 返回空响应".to_string());
-    }
-    Ok(text)
+    Err(format!(
+        "检查新版本失败（已尝试 {} 个更新源）：{}",
+        sources.len(),
+        failures.join("；")
+    ))
 }
 
 pub fn check_latest_update() -> Result<UpdateInfo, String> {
@@ -705,54 +776,276 @@ pub fn open_url_in_browser(url: &str) {
 }
 
 #[cfg(windows)]
-fn download_and_verify_windows(url: &str, dest: &PathBuf, expected_sha256: Option<&str>) -> Result<(), String> {
-    use std::io::Write;
+const RESTART_MARKER: &str = "\u{1}restart:";
 
-    let part_path = dest.with_extension("part");
-    let _ = std::fs::remove_file(&part_path);
-    let mut file = std::fs::File::create(&part_path)
-        .map_err(|e| format!("无法创建下载临时文件: {}", e))?;
+#[cfg(windows)]
+enum DownloadAttemptError {
+    /// 网络或读写问题：保留 .part 文件，下一次尝试可以断点续传。
+    Transient(String),
+    /// 本次拿到的字节不可信（尺寸不符 / SHA 不符 / 服务器忽略 Range）：丢弃 .part 重下。
+    Discard(String),
+}
+
+#[cfg(windows)]
+fn human_bytes(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MB {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    }
+}
+
+#[cfg(windows)]
+fn format_download_progress(info: &UpdateInfo, received_total: u64, speed_bps: f64) -> String {
+    let speed = if speed_bps >= 1024.0 * 1024.0 {
+        format!("{:.1} MB/s", speed_bps / (1024.0 * 1024.0))
+    } else if speed_bps >= 1024.0 {
+        format!("{:.0} KB/s", speed_bps / 1024.0)
+    } else {
+        format!("{:.0} B/s", speed_bps)
+    };
+    match info.asset_size.filter(|n| *n > 0) {
+        Some(total) => {
+            let pct = ((received_total as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+            format!(
+                "正在下载 v{}… {:.0}%（{} / {}，{}）",
+                info.latest_version,
+                pct,
+                human_bytes(received_total),
+                human_bytes(total),
+                speed
+            )
+        }
+        None => format!(
+            "正在下载 v{}… {}（{}）",
+            info.latest_version,
+            human_bytes(received_total),
+            speed
+        ),
+    }
+}
+
+/// 单次下载尝试：已有 .part 就从断点续传，成功后 rename 成目标文件。
+#[cfg(windows)]
+fn download_attempt(
+    info: &UpdateInfo,
+    url: &str,
+    dest: &PathBuf,
+    part_path: &PathBuf,
+    expected_sha256: Option<&str>,
+    on_progress: &mut impl FnMut(&UpdateInfo, u64, f64),
+) -> Result<(), DownloadAttemptError> {
+    use std::io::{Read, Write};
+
+    let expected_size = info.asset_size.filter(|n| *n > 0);
+    let mut resume_len = std::fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+    if let Some(total) = expected_size {
+        if resume_len > total {
+            let _ = std::fs::remove_file(part_path);
+            resume_len = 0;
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    if resume_len > 0 {
+        // 续传前先把已有片段重新喂给 SHA-256，否则最终哈希只覆盖后半段。
+        let mut existing = std::fs::File::open(part_path)
+            .map_err(|e| DownloadAttemptError::Transient(format!("读取断点文件失败: {}", e)))?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut fed: u64 = 0;
+        loop {
+            let n = existing
+                .read(&mut buf)
+                .map_err(|e| DownloadAttemptError::Transient(format!("读取断点文件失败: {}", e)))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            fed += n as u64;
+        }
+        if fed != resume_len {
+            let _ = std::fs::remove_file(part_path);
+            resume_len = 0;
+            hasher = Sha256::new();
+        }
+    }
+
+    let mut file = if resume_len > 0 {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(part_path)
+            .map_err(|e| DownloadAttemptError::Transient(format!("打开断点文件失败: {}", e)))?
+    } else {
+        std::fs::File::create(part_path)
+            .map_err(|e| DownloadAttemptError::Transient(format!("无法创建下载临时文件: {}", e)))?
+    };
 
     let ua = format!("JinMaiMai/{}", CURRENT_VERSION);
-    let mut hasher = Sha256::new();
-    let mut total_bytes: u64 = 0;
+    let range_header = if resume_len > 0 {
+        Some(format!("Range: bytes={}-\r\n", resume_len))
+    } else {
+        None
+    };
+    let mut downloaded: u64 = 0;
+    let mut last_emit = std::time::Instant::now();
+    let mut sample_at = std::time::Instant::now();
+    let mut sample_bytes: u64 = resume_len;
 
-    let download_res = winhttp_client::get_stream(url, &ua, None, 180_000, |chunk| {
-        file.write_all(chunk)
-            .map_err(|e| format!("写入安装包失败: {}", e))?;
-        hasher.update(chunk);
-        total_bytes += chunk.len() as u64;
-        Ok(())
-    });
+    let download_res =
+        winhttp_client::get_stream(url, &ua, range_header.as_deref(), 180_000, |chunk| {
+            let combined = resume_len + downloaded + chunk.len() as u64;
+            if let Some(total) = expected_size {
+                // 服务器忽略 Range 直接回整包时，追加会越过总长度；立刻停手并丢弃重下。
+                if combined > total {
+                    return Err(format!("{}服务器未按断点续传范围返回数据", RESTART_MARKER));
+                }
+            }
+            file.write_all(chunk)
+                .map_err(|e| format!("写入安装包失败: {}", e))?;
+            hasher.update(chunk);
+            downloaded += chunk.len() as u64;
+
+            if last_emit.elapsed().as_millis() >= 400 {
+                last_emit = std::time::Instant::now();
+                let now = std::time::Instant::now();
+                let elapsed = now.duration_since(sample_at).as_secs_f64().max(0.001);
+                let speed = (resume_len + downloaded - sample_bytes) as f64 / elapsed;
+                sample_at = now;
+                sample_bytes = resume_len + downloaded;
+                on_progress(info, resume_len + downloaded, speed);
+            }
+            Ok(())
+        });
 
     drop(file);
     if let Err(err) = download_res {
-        let _ = std::fs::remove_file(&part_path);
-        return Err(err);
+        if let Some(rest) = err.strip_prefix(RESTART_MARKER) {
+            let _ = std::fs::remove_file(part_path);
+            return Err(DownloadAttemptError::Discard(rest.to_string()));
+        }
+        // 断点文件失效（例如镜像换了文件、服务器不认这个范围）时直接丢弃重下，
+        // 否则会在同一段坏数据上反复重试。
+        if resume_len > 0 && (err.contains("HTTP 416") || err.contains("HTTP 400")) {
+            let _ = std::fs::remove_file(part_path);
+            return Err(DownloadAttemptError::Discard(format!(
+                "断点已失效，重新下载（{}）",
+                err
+            )));
+        }
+        return Err(DownloadAttemptError::Transient(err));
     }
 
-    if total_bytes < 500_000 {
-        let _ = std::fs::remove_file(&part_path);
-        return Err("下载文件不完整".to_string());
+    let total_now = resume_len + downloaded;
+    if let Some(expected) = expected_size {
+        if total_now != expected {
+            let _ = std::fs::remove_file(part_path);
+            return Err(DownloadAttemptError::Discard(format!(
+                "下载文件大小不符：期望 {}，实际 {}",
+                expected, total_now
+            )));
+        }
+    } else if total_now < 500_000 {
+        let _ = std::fs::remove_file(part_path);
+        return Err(DownloadAttemptError::Discard("下载文件不完整".to_string()));
     }
 
     if let Some(expected) = expected_sha256 {
-        let expected_clean = expected.trim().to_ascii_lowercase();
-        if !expected_clean.is_empty() {
+        let clean = expected.trim().to_ascii_lowercase();
+        if !clean.is_empty() {
             let actual = hasher.finish_hex();
-            if actual != expected_clean {
-                let _ = std::fs::remove_file(&part_path);
-                return Err(format!("SHA-256 校验失败: {}", actual));
+            if actual != clean {
+                let _ = std::fs::remove_file(part_path);
+                return Err(DownloadAttemptError::Discard(format!(
+                    "SHA-256 校验失败: {}",
+                    actual
+                )));
             }
         }
     }
 
     let _ = std::fs::remove_file(dest);
-    std::fs::rename(&part_path, dest).map_err(|e| {
-        let _ = std::fs::remove_file(&part_path);
-        format!("保存安装包失败: {}", e)
+    std::fs::rename(part_path, dest).map_err(|e| {
+        let _ = std::fs::remove_file(part_path);
+        DownloadAttemptError::Discard(format!("保存安装包失败: {}", e))
     })?;
     Ok(())
+}
+
+#[cfg(windows)]
+fn download_and_verify_windows(
+    app: &AppHandle,
+    info: &UpdateInfo,
+    dest: &PathBuf,
+) -> Result<(), String> {
+    let url = info
+        .download_url
+        .as_deref()
+        .ok_or_else(|| "未找到匹配的 Windows 更新包".to_string())?;
+    let part_path = dest.with_extension("part");
+    let expected_sha = info
+        .asset_sha256
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+
+    // 直连两次；只有能核对 SHA-256 时，失败后才允许走第三方镜像，避免被换包。
+    let mut candidates: Vec<(String, String)> = vec![
+        ("直连".to_string(), url.to_string()),
+        ("直连重试".to_string(), url.to_string()),
+    ];
+    if expected_sha.is_some() {
+        for (idx, prefix) in DOWNLOAD_MIRROR_PREFIXES.iter().enumerate() {
+            if candidates.len() >= MAX_DOWNLOAD_ATTEMPTS {
+                break;
+            }
+            candidates.push((format!("镜像 {}", idx + 1), format!("{}{}", prefix, url)));
+        }
+    }
+
+    let mut last_error = String::new();
+    let mut on_progress = |info: &UpdateInfo, total: u64, speed: f64| {
+        emit_progress(
+            app,
+            "downloading",
+            format_download_progress(info, total, speed),
+            Some(info.clone()),
+        );
+    };
+    for (idx, (label, candidate_url)) in candidates.iter().enumerate() {
+        if idx > 0 {
+            emit_progress(
+                app,
+                "downloading",
+                format!(
+                    "{}下载未完成，正在重试（第 {}/{} 次）…",
+                    label,
+                    idx + 1,
+                    candidates.len()
+                ),
+                Some(info.clone()),
+            );
+        }
+        match download_attempt(
+            info,
+            candidate_url,
+            dest,
+            &part_path,
+            expected_sha,
+            &mut on_progress,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(DownloadAttemptError::Transient(msg))
+            | Err(DownloadAttemptError::Discard(msg)) => {
+                last_error = format!("{}：{}", label, msg);
+            }
+        }
+    }
+
+    Err(format!(
+        "{}（已尝试 {} 个下载地址，可改用浏览器下载）",
+        last_error,
+        candidates.len()
+    ))
 }
 
 #[cfg(windows)]
@@ -777,10 +1070,6 @@ fn install_windows_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), Stri
         return Ok(());
     }
 
-    let url = info
-        .download_url
-        .as_deref()
-        .ok_or_else(|| "未找到匹配的 Windows 更新包".to_string())?;
     let asset_name = info
         .asset_name
         .as_deref()
@@ -789,7 +1078,14 @@ fn install_windows_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), Stri
     emit_progress(
         app,
         "downloading",
-        format!("正在下载 v{}...", info.latest_version),
+        match info.asset_size.filter(|n| *n > 0) {
+            Some(size) => format!(
+                "正在下载 v{}（{}）…",
+                info.latest_version,
+                human_bytes(size)
+            ),
+            None => format!("正在下载 v{}…", info.latest_version),
+        },
         Some(info.clone()),
     );
 
@@ -798,12 +1094,13 @@ fn install_windows_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), Stri
     let safe_name = asset_name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
     let target_file = temp_dir.join(safe_name);
 
-    download_and_verify_windows(url, &target_file, info.asset_sha256.as_deref())?;
+    download_and_verify_windows(app, info, &target_file)
+        .map_err(|e| format!("下载更新包失败：{}", e))?;
 
     emit_progress(
         app,
         "installing",
-        format!("校验通过，正在安装 v{} 并重启...", info.latest_version),
+        format!("校验通过，正在安装 v{} 并重启…", info.latest_version),
         Some(info.clone()),
     );
 
@@ -814,7 +1111,7 @@ fn install_windows_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), Stri
         Command::new(&target_file)
             .args(["/P", "/R", "/UPDATE"])
             .spawn()
-            .map_err(|e| format!("启动安装程序失败: {}", e))?;
+            .map_err(|e| format!("安装更新失败：启动安装程序失败: {}", e))?;
     } else {
         // Zero-PowerShell portable atomic swap: Windows allows renaming a running .exe in place,
         // so we move the running binary aside, copy the verified new binary into place, and launch
@@ -825,11 +1122,11 @@ fn install_windows_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), Stri
         let _ = std::fs::remove_file(&old_exe);
 
         std::fs::rename(&current_exe, &old_exe)
-            .map_err(|e| format!("备份旧版本程序失败: {}", e))?;
+            .map_err(|e| format!("安装更新失败：备份旧版本程序失败: {}", e))?;
 
         if let Err(e) = std::fs::copy(&target_file, &current_exe) {
             let _ = std::fs::rename(&old_exe, &current_exe);
-            return Err(format!("替换新版本程序失败: {}", e));
+            return Err(format!("安装更新失败：替换新版本程序失败: {}", e));
         }
         let _ = std::fs::remove_file(&target_file);
 
@@ -844,7 +1141,7 @@ fn install_windows_update(app: &AppHandle, info: &UpdateInfo) -> Result<(), Stri
         {
             let _ = std::fs::remove_file(&current_exe);
             let _ = std::fs::rename(&old_exe, &current_exe);
-            return Err(format!("启动新版本程序失败: {}", e));
+            return Err(format!("安装更新失败：启动新版本程序失败: {}", e));
         }
     }
 
@@ -1062,12 +1359,31 @@ pub fn start_background_update_checker(app: AppHandle) {
         loop {
             if let Ok(info) = check_latest_update() {
                 if info.has_update {
-                    emit_progress(
-                        &app,
-                        "available",
-                        format!("发现新版本 v{}", info.latest_version),
-                        Some(info),
-                    );
+                    let skipped = crate::config::load_settings()
+                        .skipped_update_version
+                        .map(|v| v.trim().to_string())
+                        .unwrap_or_default();
+                    if skipped == info.latest_version {
+                        // 用户主动「跳过此版本」：本轮不再打扰，等下一个版本再提示，
+                        // 并把托盘 tooltip 恢复成普通文案，避免一直挂着旧提示。
+                        if let Some(tray) = app.tray_by_id("kuro-tray") {
+                            let _ = tray.set_tooltip(Some(crate::tray::default_tray_tooltip()));
+                        }
+                    } else {
+                        let latest = info.latest_version.clone();
+                        emit_progress(
+                            &app,
+                            "available",
+                            format!("发现新版本 v{}", latest),
+                            Some(info),
+                        );
+                        if let Some(tray) = app.tray_by_id("kuro-tray") {
+                            let _ = tray.set_tooltip(Some(format!(
+                                "金麦麦 · 有新版本 v{}",
+                                latest
+                            )));
+                        }
+                    }
                 }
             }
             // Re-check every 6 hours while running
@@ -1136,6 +1452,141 @@ mod tests {
         assert_eq!(host2, "127.0.0.1");
         assert_eq!(port2, 8080);
         assert_eq!(path2, "/dl?v=1");
+    }
+
+    #[test]
+    fn static_latest_json_parses_like_api_release() {
+        // 形状取自 CI 上传的 latest.json（GitHub API release 对象子集），
+        // 客户端不需要额外的 JSON schema。
+        let raw = r##"
+        {
+          "tag_name": "v1.0.3",
+          "html_url": "https://github.com/SuperMgoo/jinmaimai/releases/tag/v1.0.3",
+          "body": "更新内容：\n- 检查更新支持静态清单",
+          "assets": [
+            {
+              "name": "JinMaiMai_1.0.3_x64-setup.exe",
+              "browser_download_url": "https://github.com/SuperMgoo/jinmaimai/releases/download/v1.0.3/JinMaiMai_1.0.3_x64-setup.exe",
+              "size": 12345678,
+              "digest": "sha256:05c1be2c444f5303770f6d59e216bc0ed7b69321fc44368e4ec231405570f950"
+            },
+            {
+              "name": "latest.json",
+              "browser_download_url": "https://github.com/SuperMgoo/jinmaimai/releases/download/v1.0.3/latest.json",
+              "size": 4096
+            }
+          ]
+        }"##;
+        let release: GhRelease =
+            serde_json::from_str(raw).expect("latest.json 应能按 release 形状解析");
+        assert_eq!(release.tag_name, "v1.0.3");
+        assert_eq!(release.html_url.as_deref().unwrap(), raw_html_url());
+        assert_eq!(release.assets.len(), 2);
+
+        let asset = select_asset(&release.assets, "windows-nsis").expect("应选中 x64 安装包");
+        assert_eq!(asset.name, "JinMaiMai_1.0.3_x64-setup.exe");
+        assert_eq!(
+            extract_sha256(&asset.digest).as_deref(),
+            Some("05c1be2c444f5303770f6d59e216bc0ed7b69321fc44368e4ec231405570f950")
+        );
+        assert!(is_newer_version(&release.tag_name, "1.0.2"));
+    }
+
+    fn raw_html_url() -> &'static str {
+        "https://github.com/SuperMgoo/jinmaimai/releases/tag/v1.0.3"
+    }
+
+    #[test]
+    fn url_host_extracts_domain_for_error_messages() {
+        assert_eq!(
+            url_host("https://github.com/SuperMgoo/jinmaimai/releases/latest/download/latest.json"),
+            "github.com"
+        );
+        assert_eq!(
+            url_host("https://api.github.com/repos/SuperMgoo/jinmaimai/releases/latest"),
+            "api.github.com"
+        );
+        assert_eq!(
+            url_host("https://ghfast.top/https://github.com/x/y.exe"),
+            "ghfast.top"
+        );
+    }
+
+    #[test]
+    fn rate_limit_errors_are_labelled() {
+        assert!(describe_check_error("服务器返回 HTTP 403").contains("限流"));
+        assert!(describe_check_error("服务器返回 HTTP 429").contains("限流"));
+        assert!(!describe_check_error("连接超时").contains("限流"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "下载 GitHub 上真实的 v1.0.2 安装包（约 2 MB，需联网）"]
+    fn download_resumes_from_partial_file() {
+        use std::io::Write;
+
+        let url = "https://github.com/SuperMgoo/jinmaimai/releases/download/v1.0.2/JinMaiMai_1.0.2_x64-setup.exe";
+        let digest = "sha256:2cc50102b18be65babab175a6c24514907bbf95a692bbe681a59cdcd1e8aa49a";
+        let size = 1_980_259u64;
+        let info = UpdateInfo {
+            current_version: "1.0.2".to_string(),
+            latest_version: "1.0.3".to_string(),
+            has_update: true,
+            release_url: REPO_RELEASES_PAGE.to_string(),
+            asset_name: Some("JinMaiMai_1.0.2_x64-setup.exe".to_string()),
+            download_url: Some(url.to_string()),
+            asset_sha256: extract_sha256(&Some(digest.to_string())),
+            asset_size: Some(size),
+            install_kind: "windows-nsis".to_string(),
+            notes_summary: String::new(),
+        };
+
+        let dir = std::env::temp_dir().join("jinmaimai-update-resume-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let dest = dir.join("installer.exe");
+        let part = dest.with_extension("part");
+
+        // 先只拿前 200KB，模拟上次下载中断留下的 .part。
+        let resume_bytes = 200_000u64;
+        {
+            let mut f = std::fs::File::create(&part).expect("create part");
+            winhttp_client::get_stream(
+                url,
+                "JinMaiMai-update-test",
+                Some(&format!("Range: bytes=0-{}\r\n", resume_bytes - 1)),
+                60_000,
+                |chunk| f.write_all(chunk).map_err(|e| e.to_string()),
+            )
+            .expect("partial fetch with Range");
+        }
+        assert_eq!(
+            std::fs::metadata(&part).expect("part metadata").len(),
+            resume_bytes,
+            "GitHub 资产链应支持 Range 请求"
+        );
+
+        let mut noop = |_: &UpdateInfo, _: u64, _: f64| {};
+        let result = download_attempt(
+            &info,
+            url,
+            &dest,
+            &part,
+            info.asset_sha256.as_deref(),
+            &mut noop,
+        )
+        .map_err(|e| match e {
+            DownloadAttemptError::Transient(m) | DownloadAttemptError::Discard(m) => m,
+        });
+        result.expect("断点续传应把剩余字节补齐");
+
+        assert_eq!(std::fs::metadata(&dest).expect("dest metadata").len(), size);
+        assert!(!part.exists(), "续传完成后不应留下 .part");
+
+        let mut hasher = Sha256::new();
+        hasher.update(&std::fs::read(&dest).expect("read installer"));
+        assert_eq!(hasher.finish_hex(), extract_sha256(&Some(digest.to_string())).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

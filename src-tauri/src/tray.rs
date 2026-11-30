@@ -9,7 +9,7 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
 
-fn default_tray_tooltip() -> &'static str {
+pub(crate) fn default_tray_tooltip() -> &'static str {
     #[cfg(windows)]
     {
         if crate::win_is_elevated() {
@@ -593,6 +593,15 @@ pub fn setup_tray(app: &AppHandle, initial: &AppSettings) -> tauri::Result<()> {
                             } else {
                                 ("up_to_date", format!("已是最新版本 v{}", info.current_version))
                             };
+                            // 托盘作为退出主窗口后的唯一入口，tooltip 也跟着反映最新状态。
+                            if let Some(tray) = app_clone.tray_by_id("kuro-tray") {
+                                let tip = if info.has_update {
+                                    format!("金麦麦 · 有新版本 v{}", info.latest_version)
+                                } else {
+                                    default_tray_tooltip().to_string()
+                                };
+                                let _ = tray.set_tooltip(Some(tip));
+                            }
                             let _ = app_clone.emit(
                                 "kuro-update-status",
                                 crate::updater::UpdateProgressEvent {

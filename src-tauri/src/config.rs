@@ -155,6 +155,9 @@ pub struct AppSettings {
     pub obs_port: u16,
     #[serde(default = "default_obs_hide_pet")]
     pub obs_hide_pet: bool,
+    /// 用户点「跳过此版本」时记下的版本号；后台检查遇到同一版本就不再弹提示。
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -184,6 +187,7 @@ impl Default for AppSettings {
             obs_enabled: default_obs_enabled(),
             obs_port: default_obs_port(),
             obs_hide_pet: default_obs_hide_pet(),
+            skipped_update_version: None,
         }
     }
 }
@@ -242,6 +246,11 @@ fn normalize_loaded_settings(mut parsed: AppSettings) -> AppSettings {
         | "siamese" => "jinmaimai".to_string(),
         other => other.to_string(),
     };
+    // 空串等于没跳过；顺便把 "v1.0.3" 这种写法统一成 "1.0.3"，方便和 latest_version 比较。
+    parsed.skipped_update_version = parsed
+        .skipped_update_version
+        .map(|v| v.trim().trim_start_matches(['v', 'V']).to_string())
+        .filter(|v| !v.is_empty());
     parsed
 }
 
@@ -520,5 +529,25 @@ mod tests {
         let parsed: AppSettings = serde_json::from_str(legacy).expect("legacy json should parse");
         assert_eq!(parsed.tail_key_mode, "smart");
         assert_eq!(parsed.tail_key_ids, default_tail_key_ids());
+        assert_eq!(parsed.skipped_update_version, None);
+    }
+
+    #[test]
+    fn skipped_update_version_is_trimmed_and_normalized() {
+        let mut parsed = AppSettings::default();
+        parsed.skipped_update_version = Some("  V1.0.3 ".to_string());
+        assert_eq!(
+            normalize_loaded_settings(parsed)
+                .skipped_update_version
+                .as_deref(),
+            Some("1.0.3")
+        );
+
+        let mut blank = AppSettings::default();
+        blank.skipped_update_version = Some("   ".to_string());
+        assert_eq!(
+            normalize_loaded_settings(blank).skipped_update_version,
+            None
+        );
     }
 }

@@ -80,3 +80,32 @@ jobs:
           fi
           echo "== release assets =="
           gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name'
+
+      - name: Publish static latest.json update manifest
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # 客户端首选 releases/latest/download/latest.json 这条非 API 路径检查更新，
+          # 既不消耗 GitHub 匿名 API 配额，也不会被共享出口 IP 的限流连坐。
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" > latest.json
+          # 老 release 的 asset digest 可能为空，这里按本地构建产物补一次 SHA-256。
+          python3 - <<'PY'
+          import glob, hashlib, json, os
+          manifest = json.load(open('latest.json', encoding='utf-8'))
+          installers = sorted(glob.glob('src-tauri/target/release/bundle/nsis/JinMaiMai_*_x64-setup.exe'))
+          if installers:
+              path = installers[-1]
+              data = open(path, 'rb').read()
+              sha = hashlib.sha256(data).hexdigest()
+              for asset in manifest.get('assets', []):
+                  if asset.get('name') == os.path.basename(path):
+                      asset['digest'] = f'sha256:{sha}'
+                      asset['size'] = len(data)
+          json.dump(manifest, open('latest.json', 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
+          PY
+          gh release upload "$GITHUB_REF_NAME" latest.json --clobber
+          echo "== update manifest =="
+          gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[] | "\(.name) \(.size)"'

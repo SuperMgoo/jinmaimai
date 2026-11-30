@@ -35,6 +35,7 @@ interface AppSettings {
   obsEnabled?: boolean;
   obsPort?: number;
   obsHidePet?: boolean;
+  skippedUpdateVersion?: string | null;
 }
 
 type InputEvent =
@@ -77,6 +78,8 @@ let appVersion = '4.9.1';
 let latestUpdateInfo: UpdateInfo | null = null;
 let updateBusy = false;
 let dismissedVersion: string | null = null;
+/** 上一次失败发生的阶段，决定「重试」按钮是重新检查还是重新下载。 */
+let lastUpdateFailure: 'check' | 'download' | 'install' = 'check';
 let toastAutoHideTimer: number | null = null;
 let sliderDragging = false;
 let altOverride = false;
@@ -122,6 +125,8 @@ const scaleValueEl = document.getElementById('scale-value') as HTMLButtonElement
 const updateToastEl = document.getElementById('update-toast') as HTMLDivElement;
 const updateToastTextEl = document.getElementById('update-toast-text') as HTMLSpanElement;
 const btnToastInstallEl = document.getElementById('btn-toast-install') as HTMLButtonElement;
+const btnToastRetryEl = document.getElementById('btn-toast-retry') as HTMLButtonElement;
+const btnToastSkipEl = document.getElementById('btn-toast-skip') as HTMLButtonElement;
 const btnToastOpenEl = document.getElementById('btn-toast-open') as HTMLButtonElement;
 const btnToastCloseEl = document.getElementById('btn-toast-close') as HTMLButtonElement;
 const tailPickerBarEl = document.getElementById('tail-picker-bar') as HTMLDivElement;
@@ -424,16 +429,30 @@ function hideUpdateToast(): void {
 
 function showUpdateToast(
   text: string,
-  options: { showInstall?: boolean; showOpen?: boolean; autoHideMs?: number; busy?: boolean } = {},
+  options: {
+    showInstall?: boolean;
+    showRetry?: boolean;
+    showSkip?: boolean;
+    showOpen?: boolean;
+    openLabel?: string;
+    autoHideMs?: number;
+    busy?: boolean;
+  } = {},
 ): void {
   if (toastAutoHideTimer !== null) {
     window.clearTimeout(toastAutoHideTimer);
     toastAutoHideTimer = null;
   }
   updateToastTextEl.textContent = text;
+  updateToastTextEl.title = text;
   btnToastInstallEl.classList.toggle('hidden', !options.showInstall);
   btnToastInstallEl.disabled = Boolean(options.busy);
+  btnToastRetryEl.classList.toggle('hidden', !options.showRetry);
+  btnToastRetryEl.disabled = Boolean(options.busy);
+  btnToastSkipEl.classList.toggle('hidden', !options.showSkip);
+  btnToastSkipEl.disabled = Boolean(options.busy);
   btnToastOpenEl.classList.toggle('hidden', !options.showOpen);
+  btnToastOpenEl.textContent = options.openLabel ?? '发布页';
   updateToastEl.classList.remove('hidden');
   void invoke('set_update_banner_open', { open: true });
   requestAnimationFrame(() => syncWin7OverlayFn?.(false));
@@ -443,6 +462,40 @@ function showUpdateToast(
       hideUpdateToast();
     }, options.autoHideMs);
   }
+}
+
+const UPDATE_FAILURE_LABELS: Record<'check' | 'download' | 'install', string> = {
+  check: '检查失败',
+  download: '下载失败',
+  install: '安装失败',
+};
+
+function classifyUpdateFailure(message: string): 'check' | 'download' | 'install' {
+  if (message.includes('下载更新包失败')) return 'download';
+  if (message.includes('安装更新失败')) return 'install';
+  return 'check';
+}
+
+/** 失败不再只有一句「检查失败」：按阶段给提示，并给出重试 / 浏览器下载两条退路。 */
+function showUpdateFailure(message: string): void {
+  lastUpdateFailure = classifyUpdateFailure(message);
+  setUpdateHint(UPDATE_FAILURE_LABELS[lastUpdateFailure], 'error');
+  const hasDownload = Boolean(latestUpdateInfo?.hasUpdate && latestUpdateInfo.downloadUrl);
+  showUpdateToast(`⚠ ${message}`, {
+    showRetry: true,
+    showOpen: lastUpdateFailure === 'check' || hasDownload,
+    openLabel: hasDownload ? '浏览器下载' : '发布页',
+    // 下载/安装失败停在气泡上，等用户决定；检查失败自动收起，别一直挡着角色。
+    autoHideMs: lastUpdateFailure === 'check' ? 8000 : 0,
+  });
+}
+
+function openUpdateInBrowser(): void {
+  const url =
+    latestUpdateInfo?.downloadUrl ||
+    latestUpdateInfo?.releaseUrl ||
+    'https://github.com/SuperMgoo/jinmaimai/releases/latest';
+  void invoke('open_release_page', { url });
 }
 
 function handleUpdateProgressEvent(ev: UpdateProgressEvent, fromManual = false): void {
@@ -465,6 +518,7 @@ function handleUpdateProgressEvent(ev: UpdateProgressEvent, fromManual = false):
         if (fromManual || dismissedVersion !== ver) {
           showUpdateToast(`✨ 发现新版本 v${ver}`, {
             showInstall: Boolean(latestUpdateInfo.downloadUrl),
+            showSkip: true,
             showOpen: !latestUpdateInfo.downloadUrl,
           });
         }
@@ -484,11 +538,7 @@ function handleUpdateProgressEvent(ev: UpdateProgressEvent, fromManual = false):
       break;
     case 'error':
       updateBusy = false;
-      setUpdateHint('检查失败', 'error');
-      showUpdateToast(`⚠ ${ev.message}`, {
-        showOpen: true,
-        autoHideMs: 5200,
-      });
+      showUpdateFailure(ev.message);
       break;
   }
 }
@@ -504,15 +554,20 @@ async function triggerInstallUpdate(): Promise<void> {
   } catch (err) {
     updateBusy = false;
     const msg = typeof err === 'string' ? err : String(err);
-    setUpdateHint('更新失败', 'error');
-    showUpdateToast(`⚠ ${msg}`, { showOpen: true, autoHideMs: 6500 });
+    showUpdateFailure(msg);
   }
 }
 
-async function triggerManualUpdateCheck(): Promise<void> {
+async function triggerManualUpdateCheck(forceCheck = false): Promise<void> {
   if (updateBusy) return;
-  // If we already know an update is ready, clicking the menu item immediately starts installing it!
-  if (latestUpdateInfo?.hasUpdate && latestUpdateInfo.downloadUrl) {
+  // 已经知道有可用更新时，点菜单直接开始装；但对「已跳过的版本」要重新检查，
+  // 免得用户点一下检查更新就被静默安装掉自己跳过的版本。
+  if (
+    !forceCheck &&
+    latestUpdateInfo?.hasUpdate &&
+    latestUpdateInfo.downloadUrl &&
+    latestUpdateInfo.latestVersion !== settings.skippedUpdateVersion
+  ) {
     await triggerInstallUpdate();
     return;
   }
@@ -535,6 +590,29 @@ async function triggerManualUpdateCheck(): Promise<void> {
   } catch (err) {
     const msg = typeof err === 'string' ? err : String(err);
     handleUpdateProgressEvent({ stage: 'error', message: msg, info: null }, true);
+  }
+}
+
+async function retryLastUpdateAction(): Promise<void> {
+  if (updateBusy) return;
+  if (lastUpdateFailure === 'check' || !latestUpdateInfo?.downloadUrl) {
+    await triggerManualUpdateCheck(true);
+    return;
+  }
+  await triggerInstallUpdate();
+}
+
+async function skipCurrentUpdateVersion(): Promise<void> {
+  const ver = latestUpdateInfo?.latestVersion;
+  if (!ver || updateBusy) return;
+  dismissedVersion = ver;
+  settings.skippedUpdateVersion = ver;
+  setUpdateHint(`↷ 已跳过 v${ver}`);
+  hideUpdateToast();
+  try {
+    await invoke('skip_update_version', { version: ver });
+  } catch (err) {
+    console.error('Failed to persist skipped update version:', err);
   }
 }
 
@@ -576,10 +654,19 @@ async function bootstrap(): Promise<void> {
     void triggerInstallUpdate();
   });
 
+  btnToastRetryEl.addEventListener('click', (e) => {
+    e.stopPropagation();
+    void retryLastUpdateAction();
+  });
+
+  btnToastSkipEl.addEventListener('click', (e) => {
+    e.stopPropagation();
+    void skipCurrentUpdateVersion();
+  });
+
   btnToastOpenEl.addEventListener('click', (e) => {
     e.stopPropagation();
-    const url = latestUpdateInfo?.releaseUrl || 'https://github.com/SuperMgoo/jinmaimai/releases/latest';
-    void invoke('open_release_page', { url });
+    openUpdateInBrowser();
   });
 
   btnToastCloseEl.addEventListener('click', (e) => {

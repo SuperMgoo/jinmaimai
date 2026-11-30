@@ -31,6 +31,7 @@ interface AppSettings {
   obsEnabled: boolean;
   obsPort: number;
   obsHidePet: boolean;
+  skippedUpdateVersion?: string | null;
 }
 
 interface UpdateInfo {
@@ -380,7 +381,10 @@ async function createDesktopShortcut(): Promise<void> {
 
 async function triggerManualUpdateCheck(): Promise<void> {
   const hint = document.getElementById('update-hint');
-  if (hint) hint.textContent = '检查中…';
+  if (hint) {
+    hint.textContent = '检查中…';
+    hint.title = '';
+  }
   try {
     const info = await invoke<UpdateInfo>('check_for_update');
     if (info.hasUpdate) {
@@ -398,12 +402,16 @@ async function triggerManualUpdateCheck(): Promise<void> {
         hint.classList.remove('copied');
       }, 2200);
     }
-  } catch {
+  } catch (err) {
+    const msg = typeof err === 'string' ? err : String(err);
     if (hint) {
-      hint.textContent = '检查失败，稍后再试';
+      // 菜单行太窄，放简短结论；完整原因挂在 title 上，鼠标停一下能看到。
+      hint.textContent = msg.includes('限流') ? '接口限流，稍后再试' : '检查失败，点「检查」重试';
+      hint.title = msg;
       setTimeout(() => {
         hint.textContent = DEFAULT_UPDATE_HINT;
-      }, 2200);
+        hint.title = '';
+      }, 2600);
     }
   }
 }

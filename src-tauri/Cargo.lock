@@ -1703,7 +1703,7 @@ dependencies = [
 
 [[package]]
 name = "jinmaimai"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "block2",
  "objc2",

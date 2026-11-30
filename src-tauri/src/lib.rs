@@ -693,6 +693,21 @@ fn open_release_page(url: String) {
     updater::open_url_in_browser(&url);
 }
 
+/// 记住「跳过此版本」：只影响后台自动提示，手动检查更新仍会显示。
+#[tauri::command]
+fn skip_update_version(app: AppHandle, state: State<'_, AppState>, version: String) -> AppSettings {
+    let clean = version.trim().trim_start_matches(['v', 'V']).to_string();
+    let updated = {
+        let mut current = state.settings.lock().unwrap();
+        current.skipped_update_version = if clean.is_empty() { None } else { Some(clean) };
+        let snapshot = current.clone();
+        save_settings(&snapshot);
+        snapshot
+    };
+    let _ = app.emit("kuro-settings", updated.clone());
+    updated
+}
+
 #[tauri::command]
 #[cfg(windows)]
 fn save_window_pos(app: AppHandle) {
@@ -2200,6 +2215,7 @@ pub fn run() {
             check_for_update,
             install_update,
             open_release_page,
+            skip_update_version,
             quit_app,
         ])
         .run(tauri::generate_context!())
